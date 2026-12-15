@@ -24,6 +24,7 @@ Press **R1** in the host list to cycle profiles. Your selection is saved and app
 | 720p / 30 FPS (HW) | 6 Mbps | Videodec2 |
 | 720p / 30 FPS | 6 Mbps | FFmpeg |
 | 720p / 60 FPS | 11 Mbps | FFmpeg |
+| 720p / 60 FPS (HW) | 11 Mbps | Videodec2 |
 | 1080p / 30 FPS | 14 Mbps | FFmpeg |
 | 1080p / 60 FPS | 20 Mbps | FFmpeg |
 | 1080p / 60 FPS (HW) | 20 Mbps | Videodec2 |
@@ -38,7 +39,7 @@ Version 0.2.4 defaults to **Fit** and applies it automatically as the incoming f
 
 ## Diagnostics
 
-The in-stream overlay shows the current decoder (**HW**, **SW**, or **SW fallback**) and the rates for frames received (**RX**), decoded (**DEC**), and submitted to VideoOut (**OUT**). It also shows average video packet processing and frame preparation times in microseconds. In 0.2.2 and later, the frame preparation time excludes the final copy to the display buffer. **LOG open** means the log file was opened successfully.
+The stats overlay is off by default. Press **Triangle** in the host list to turn it on or off; the setting is saved. When on, it shows the current decoder (**HW**, **SW**, or **SW fallback**) and the rates for frames received (**RX**), decoded (**DEC**), and submitted to VideoOut (**OUT**). It also shows average video packet processing and frame preparation times in microseconds. The frame preparation time covers converting the frame directly into the display buffer, which is split across several CPU cores. **LOG open** means the log file was opened successfully.
 
 The PS4 log at `/data/steam-remote-ps4/startup.log` records connection stages, decoder fallback errors, and periodic frame rates. If RX drops, compare that interval with `logs/streaming_log.txt` in the Steam installation on your PC. If RX and DEC stay steady while OUT drops, investigate the PS4 display path. Share relevant log excerpts without pairing files.
 

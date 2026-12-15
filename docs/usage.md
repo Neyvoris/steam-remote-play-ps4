@@ -32,7 +32,7 @@ Open screen calibration with OPTIONS from the host list or L3 + R3 during a stre
 
 ## Diagnose FPS drops
 
-Use the same game, scene, profile, and screen mode for comparisons. Record the overlay while the drop is happening.
+Turn on the stats overlay with Triangle in the host list. Use the same game, scene, profile, and screen mode for comparisons. Record the overlay while the drop is happening.
 
 | Overlay | What it measures | Where to investigate |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ Use the same game, scene, profile, and screen mode for comparisons. Record the o
 | Two values in us | Average packet processing and frame preparation times | CPU work per packet and per prepared frame |
 | LOG open / failed | Whether opening the PS4 log succeeded | Local logging availability |
 
-At 60 FPS, frames arrive about every 16.7 ms. The frame preparation metric excludes the final display-buffer copy and waiting for VideoOut. OUT counts submissions, so it is not a direct measurement of HDMI refresh. Steam timing summaries can contain anomalous network values and should be compared with the on-screen counters.
+At 60 FPS, frames arrive about every 16.7 ms. The frame preparation metric includes writing into the display buffer, but not waiting for VideoOut. A new frame is drawn only once the previous one has reached the screen, so the newest frame is always the one shown. OUT counts submissions, so it is not a direct measurement of HDMI refresh. Steam timing summaries can contain anomalous network values and should be compared with the on-screen counters.
 
 One observed 1080p/60 software session showed RX 59, DEC 59, OUT 11. A later build that staged frames in cached memory showed OUT around 41-42 in sampled scenes. These captures establish that output can bottleneck even when decode keeps up. They do not establish a guaranteed rate across games or consoles. Compare software and HW profiles in the same scene. A prior HW session reported high decode-stage latency, so HW should be measured rather than assumed to be faster.
 

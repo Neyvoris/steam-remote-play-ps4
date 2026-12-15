@@ -18,10 +18,13 @@ int screen_init(void);
 int screen_set_stream_height(int height);
 void screen_shutdown(void);
 uint32_t *screen_pixels(void);
+/* Like screen_pixels, but NULL while an earlier flip is still waiting for vsync. */
+uint32_t *screen_next_frame(void);
 int screen_present(void);
 void screen_output_size(int *width, int *height);
 void screen_menu(const char *status, const char *host, const char *detail);
-void screen_host_menu(const char *status, const char *host, const char *detail, const char *profile);
+void screen_host_menu(const char *status, const char *host, const char *detail, const char *profile,
+                      bool stats);
 ScreenArea screen_area_default(void);
 ScreenArea screen_area_load(void);
 bool screen_area_save(ScreenArea area);
