@@ -368,7 +368,7 @@ void screen_host_menu(const char *status, const char *host, const char *detail, 
     rect(fb, 0, 140, SCREEN_WIDTH, 4, 0xff4d3524);
     rect(fb, 64, 55, 8, 46, blue);
     text(fb, 92, 56, 4, white, "Steam Remote Play");
-    text(fb, 1024, 70, 2, muted, "PS4  0.2.5");
+    text(fb, 1024, 70, 2, muted, "PS4  0.2.6");
 
     rect(fb, 64, 182, 1152, 367, 0xff3d2b1d);
     rect(fb, 64, 182, 1152, 3, blue);
