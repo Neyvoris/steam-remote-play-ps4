@@ -18,7 +18,7 @@ static unsigned draw_buffer_index;
 static int64_t flip = 1;
 enum { DISPLAY_BUFFERS = 3 };
 static int64_t buffer_flips[DISPLAY_BUFFERS];
-static int64_t displayed_flip;
+static int64_t displayed_flip, submitted_flip;
 static uint32_t *buffers[DISPLAY_BUFFERS];
 static int output_width = SCREEN_WIDTH, output_height = SCREEN_HEIGHT;
 static const size_t alignment = 0x200000;
@@ -206,6 +206,7 @@ void screen_shutdown(void)
     reserved = 0;
     draw_buffer_index = 0;
     displayed_flip = 0;
+    submitted_flip = 0;
     for (unsigned i = 0; i < DISPLAY_BUFFERS; ++i) buffer_flips[i] = 0;
 }
 
@@ -215,13 +216,16 @@ void screen_output_size(int *width, int *height)
     *height = output_height;
 }
 
-uint32_t *screen_pixels(void)
+static void update_displayed_flip(void)
 {
-    if (handle < 0) return NULL;
     OrbisVideoOutFlipStatus status = {0};
     if (sceVideoOutGetFlipStatus(handle, &status) >= 0 &&
         status.flipArg > displayed_flip && status.flipArg < flip)
         displayed_flip = status.flipArg;
+}
+
+static uint32_t *free_buffer(void)
+{
     for (unsigned i = 0; i < DISPLAY_BUFFERS; ++i) {
         /* Reuse only buffers that are neither scanned out nor queued. */
         if (buffer_flips[i] == 0 || buffer_flips[i] < displayed_flip) {
@@ -232,11 +236,27 @@ uint32_t *screen_pixels(void)
     return NULL;
 }
 
+uint32_t *screen_pixels(void)
+{
+    if (handle < 0) return NULL;
+    update_displayed_flip();
+    return free_buffer();
+}
+
+uint32_t *screen_next_frame(void)
+{
+    if (handle < 0) return NULL;
+    update_displayed_flip();
+    if (submitted_flip > displayed_flip) return NULL;
+    return free_buffer();
+}
+
 int screen_present(void)
 {
     if (handle < 0) return -1;
     int rc = sceVideoOutSubmitFlip(handle, (int)draw_buffer_index, ORBIS_VIDEO_OUT_FLIP_VSYNC, flip);
     if (rc < 0) return rc;
+    submitted_flip = flip;
     buffer_flips[draw_buffer_index] = flip++;
     (void)sceGnmSubmitDone();
     return 0;
@@ -335,7 +355,8 @@ static void menu_detail(uint32_t *fb, int x, int y, const char *message)
     }
 }
 
-void screen_host_menu(const char *status, const char *host, const char *detail, const char *profile)
+void screen_host_menu(const char *status, const char *host, const char *detail, const char *profile,
+                      bool stats)
 {
     uint32_t *fb = screen_pixels();
     if (!fb) return;
@@ -347,7 +368,7 @@ void screen_host_menu(const char *status, const char *host, const char *detail, 
     rect(fb, 0, 140, SCREEN_WIDTH, 4, 0xff4d3524);
     rect(fb, 64, 55, 8, 46, blue);
     text(fb, 92, 56, 4, white, "Steam Remote Play");
-    text(fb, 1024, 70, 2, muted, "PS4  0.2.5");
+    text(fb, 1024, 70, 2, muted, "PS4  0.2.6");
 
     rect(fb, 64, 182, 1152, 367, 0xff3d2b1d);
     rect(fb, 64, 182, 1152, 3, blue);
@@ -371,9 +392,11 @@ void screen_host_menu(const char *status, const char *host, const char *detail, 
     rect(fb, 0, 581, SCREEN_WIDTH, 139, 0xff1b130d);
     if (selecting) {
         text(fb, 64, 611, 2, white, "D-PAD Select    CROSS Connect    SQUARE Pair again");
-        text(fb, 64, 647, 2, muted, "OPTIONS Screen size    CIRCLE Exit");
+        text(fb, 64, 647, 2, muted, stats ? "OPTIONS Screen size    TRIANGLE Stats: On    CIRCLE Exit" :
+                                            "OPTIONS Screen size    TRIANGLE Stats: Off    CIRCLE Exit");
     } else if (profile) {
-        text(fb, 64, 611, 2, muted, "OPTIONS Screen size    CIRCLE Exit");
+        text(fb, 64, 611, 2, muted, stats ? "OPTIONS Screen size    TRIANGLE Stats: On    CIRCLE Exit" :
+                                            "OPTIONS Screen size    TRIANGLE Stats: Off    CIRCLE Exit");
     } else if (strcmp(status, "Connecting") == 0 || strcmp(status, "Opening Big Picture") == 0 ||
                strncmp(status, "PIN:", 4) == 0) {
         text(fb, 64, 611, 2, muted, "CIRCLE Cancel");
@@ -383,5 +406,5 @@ void screen_host_menu(const char *status, const char *host, const char *detail, 
 
 void screen_menu(const char *status, const char *host, const char *detail)
 {
-    screen_host_menu(status, host, detail, NULL);
+    screen_host_menu(status, host, detail, NULL, false);
 }

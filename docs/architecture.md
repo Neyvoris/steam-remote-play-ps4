@@ -18,8 +18,8 @@ The project is a native C application built with OpenOrbis. Its stream comes fro
 
 1. Steam captures and encodes the game or desktop. The selected profile requests maximum resolution, frame rate, and bitrate. Steam negotiates the active stream.
 2. IHSlib assembles video access units. The software profile uses FFmpeg H.264. HW profiles attempt Videodec2 and fall back to software if the native path fails.
-3. The media path keeps the latest ready frame for presentation. A superseded image can be dropped before display. The renderer scales and converts YUV to RGB in cached memory, then copies to the VideoOut buffer.
-4. The three display buffers allow preparation while a prior frame is queued. Buffers are reused only after VideoOut reports a newer displayed frame. The renderer recalculates aspect and crop for the incoming frame.
+3. The media path keeps the latest ready frame for presentation. A superseded image can be dropped before display. The renderer scales and converts YUV to RGB directly into the VideoOut buffer, split into row bands across a small worker pool.
+4. A frame is prepared only when no earlier flip is still waiting for vsync, so a newer frame replaces an older one instead of queuing behind it. Buffers are reused only after VideoOut reports a newer displayed frame. The renderer recalculates aspect and crop for the incoming frame.
 5. Opus stereo is decoded into the audio queue. DualShock state is sent through the session input channel, with local shortcuts for disconnect and calibration.
 
 ## Builds and releases

@@ -13,7 +13,8 @@
 #include <string.h>
 
 enum { MAX_HOSTS = 12 };
-enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW, PROFILE_COUNT };
+enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW,
+       PROFILE_720_60_HW, PROFILE_COUNT };
 typedef struct {
     unsigned width, height, fps, bitrate;
     IHS_StreamQuality quality;
@@ -29,9 +30,13 @@ static const StreamProfile profiles[PROFILE_COUNT] = {
                           "1080p / 60 FPS (HW)", true},
     [PROFILE_720_30_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast,
                          "720p / 30 FPS (HW)", true},
+    [PROFILE_720_60_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
+                         "720p / 60 FPS (HW)", true},
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
+static const char stats_path[] = "/data/steam-remote-ps4/stats-overlay.txt";
+static const char stats_temp[] = "/data/steam-remote-ps4/stats-overlay.tmp";
 typedef enum { EVENT_NONE, EVENT_AUTHORIZED, EVENT_AUTH_FAILED, EVENT_STREAM_READY, EVENT_STREAM_FAILED } Event;
 typedef enum { BROWSING, REQUESTING, PAIRING } MenuPhase;
 typedef struct {
@@ -200,6 +205,27 @@ static bool save_profile(unsigned profile)
     if (fclose(file) != 0) ok = false;
     if (ok && rename(profile_temp, profile_path) == 0) return true;
     remove(profile_temp);
+    return false;
+}
+
+/* The developer stats overlay is off unless turned on from the host menu. */
+static bool load_stats_overlay(void)
+{
+    FILE *file = fopen(stats_path, "r");
+    if (!file) return false;
+    int value = fgetc(file);
+    fclose(file);
+    return value == '1';
+}
+
+static bool save_stats_overlay(bool enabled)
+{
+    FILE *file = fopen(stats_temp, "w");
+    if (!file) return false;
+    bool ok = fprintf(file, "%d\n", enabled ? 1 : 0) > 0;
+    if (fclose(file) != 0) ok = false;
+    if (ok && rename(stats_temp, stats_path) == 0) return true;
+    remove(stats_temp);
     return false;
 }
 
@@ -385,7 +411,7 @@ static void calibrate_screen(ScreenArea *area, bool live, uint32_t buttons)
 }
 
 static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *info,
-                        const char *name, ScreenArea *area, StreamProfile profile)
+                        const char *name, ScreenArea *area, StreamProfile profile, bool show_stats)
 {
     static const IHS_StreamSessionCallbacks callbacks = {
         .configuring = configuring, .connected = connected, .finalized = finalized
@@ -445,9 +471,9 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
                      startup_log_available() ? "open" : "failed");
             hud_start = status;
             hud_started = hud_now;
-            redraw = got_video;
+            redraw = got_video && show_stats;
         }
-        if (media_present(*area, NULL, redraw, hud)) {
+        if (media_present(*area, NULL, redraw, show_stats ? hud : NULL)) {
             if (!got_video && !stopping) {
                 playback_started = sceKernelGetProcessTime();
                 playback_start = media_video_status();
@@ -537,6 +563,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
     MenuPhase phase = BROWSING;
     ScreenArea area = screen_area_load();
     unsigned video_profile = load_profile();
+    bool show_stats = load_stats_overlay();
     unsigned selected = 0;
     uint32_t previous = gamepad_buttons();
     uint64_t next_draw = 0, deadline = 0;
@@ -577,6 +604,13 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 else status[0] = 0;
                 next_draw = 0;
             }
+            if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
+                show_stats = !show_stats;
+                if (!save_stats_overlay(show_stats))
+                    snprintf(status, sizeof(status), "Stats setting could not be saved.");
+                else status[0] = 0;
+                next_draw = 0;
+            }
             if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {
                 calibrate_screen(&area, false, buttons);
                 previous = gamepad_buttons();
@@ -614,7 +648,8 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             info.steamId = paired.steam_id;
             IHS_ClientConfig session_config = *config;
             session_config.secretKey = paired.secret;
-            const char *stream_status = play(&session_config, &info, target.hostname, &area, profiles[video_profile]);
+            const char *stream_status = play(&session_config, &info, target.hostname, &area, profiles[video_profile],
+                                            show_stats);
             memset(&info, 0, sizeof(info));
             snprintf(status, sizeof(status), "%s", stream_status);
             phase = BROWSING;
@@ -680,10 +715,11 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             } else if (count) {
                 snprintf(label, sizeof(label), "[%u/%u] %s", selected + 1, count, host.hostname);
                 snprintf(detail, sizeof(detail), "%s", status[0] ? status : "OPTIONS: screen size. SQUARE: pair again.");
-                screen_host_menu("Choose a Steam PC", label, detail, profiles[video_profile].label);
+                screen_host_menu("Choose a Steam PC", label, detail, profiles[video_profile].label, show_stats);
             } else {
                 screen_host_menu("Looking for Steam", "Waiting for a PC on this network",
-                                 "Enable Steam Remote Play. OPTIONS: screen size.", profiles[video_profile].label);
+                                 "Enable Steam Remote Play. OPTIONS: screen size.", profiles[video_profile].label,
+                                 show_stats);
             }
             next_draw = now + 80000;
         }
