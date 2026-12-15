@@ -14,7 +14,8 @@
 #include <string.h>
 
 enum { MAX_HOSTS = 12 };
-enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW, PROFILE_COUNT };
+enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW,
+       PROFILE_720_60_HW, PROFILE_COUNT };
 typedef struct {
     unsigned width, height, fps, bitrate;
     IHS_StreamQuality quality;
@@ -30,9 +31,13 @@ static const StreamProfile profiles[PROFILE_COUNT] = {
                           "1080p / 60 FPS (HW)", true},
     [PROFILE_720_30_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast,
                          "720p / 30 FPS (HW)", true},
+    [PROFILE_720_60_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
+                         "720p / 60 FPS (HW)", true},
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
+static const char stats_path[] = "/data/steam-remote-ps4/stats-overlay.txt";
+static const char stats_temp[] = "/data/steam-remote-ps4/stats-overlay.tmp";
 typedef enum { EVENT_NONE, EVENT_AUTHORIZED, EVENT_AUTH_FAILED, EVENT_STREAM_READY, EVENT_STREAM_FAILED } Event;
 typedef enum { BROWSING, REQUESTING, PAIRING } MenuPhase;
 typedef struct {
@@ -204,6 +209,27 @@ static bool save_profile(unsigned profile)
     return false;
 }
 
+/* The developer stats overlay is off unless turned on from the host menu. */
+static bool load_stats_overlay(void)
+{
+    FILE *file = fopen(stats_path, "r");
+    if (!file) return false;
+    int value = fgetc(file);
+    fclose(file);
+    return value == '1';
+}
+
+static bool save_stats_overlay(bool enabled)
+{
+    FILE *file = fopen(stats_temp, "w");
+    if (!file) return false;
+    bool ok = fprintf(file, "%d\n", enabled ? 1 : 0) > 0;
+    if (fclose(file) != 0) ok = false;
+    if (ok && rename(stats_temp, stats_path) == 0) return true;
+    remove(stats_temp);
+    return false;
+}
+
 static bool request_stream(IHS_Client *client, const IHS_HostInfo *host, const StreamProfile *profile, bool desktop)
 {
     const IHS_StreamingRequest request = {
@@ -338,7 +364,7 @@ static void log_stream_rates(const MediaVideoStatus *before, const MediaVideoSta
     const unsigned decoded = (unsigned)((after->decoded - before->decoded) * UINT64_C(10000000) / elapsed_us);
     const unsigned shown = (unsigned)((after->submitted - before->submitted) * UINT64_C(10000000) / elapsed_us);
     char rates[192];
-    snprintf(rates, sizeof(rates), "Video FPS: received %u.%u, decoded %u.%u, displayed %u.%u, Steam target %u/%u, limiter flags 0x%x",
+    snprintf(rates, sizeof(rates), "Video FPS: received %u.%u, decoded %u.%u, submitted %u.%u, Steam target %u/%u, limiter flags 0x%x",
              arrived / 10, arrived % 10, decoded / 10, decoded % 10, shown / 10, shown % 10,
              after->host_fps_num, after->host_fps_den, after->host_fps_limits);
     startup_log_step(rates);
@@ -431,6 +457,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     uint64_t menu_update = 0, sample_started = 0;
     MediaVideoStatus sample_start = {0}, hud_start = {0};
     uint64_t hud_started = started_at;
+    unsigned previous_shown = screen_shown();
     char hud[96] = "Measuring stream FPS...";
     GamepadPointer pointer = {.cursor = {0.5f, 0.5f}};
     bool controls_open = false;
@@ -444,15 +471,17 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
         if (hud_now - hud_started >= UINT64_C(1000000)) {
             const MediaVideoStatus status = media_video_status();
             const uint64_t elapsed = hud_now - hud_started;
-            snprintf(hud, sizeof(hud), "%s | RX %u DEC %u OUT %u FPS | %u/%u us | LOG %s",
+            unsigned shown = screen_shown();
+            snprintf(hud, sizeof(hud), "%s RX %u DEC %u OUT %u FLIP %u | D/R %u/%u us",
                      status.hardware_fallback ? "SW fallback" :
                      status.hardware_active ? "HW" : "SW",
                      (unsigned)((status.received - hud_start.received) * UINT64_C(1000000) / elapsed),
                      (unsigned)((status.decoded - hud_start.decoded) * UINT64_C(1000000) / elapsed),
                      (unsigned)((status.submitted - hud_start.submitted) * UINT64_C(1000000) / elapsed),
-                     status.average_decode_us, status.average_render_us,
-                     startup_log_available() ? "open" : "failed");
-            if (status.decoded == hud_start.decoded) redraw |= got_video;
+                     (unsigned)((shown - previous_shown) * UINT64_C(1000000) / elapsed),
+                     status.average_decode_us, status.average_render_us);
+            previous_shown = shown;
+            if (*stats && status.decoded == hud_start.decoded) redraw |= got_video;
             hud_start = status;
             hud_started = hud_now;
         }
@@ -506,8 +535,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             } else if (quick && accept) {
                 if (!row) {
                     unsigned choice = (*next_profile + 1) % PROFILE_COUNT;
-                    if (save_profile(choice)) *next_profile = choice;
-                    else startup_log_step("Cannot save video profile");
+                    *next_profile = choice;
                 } else *stats = !*stats;
             } else if (!quick && (pressed & ORBIS_PAD_BUTTON_TRIANGLE)) {
                 *switch_mode = true;
@@ -554,6 +582,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             } else if (now - sample_started >= UINT64_C(5000000)) {
                 MediaVideoStatus sample_end = media_video_status();
                 log_stream_rates(&sample_start, &sample_end, now - sample_started);
+                media_timing_log();
                 sample_start = sample_end;
                 sample_started = now;
             }
@@ -577,6 +606,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     MediaVideoStatus video = media_video_status();
     startup_log_result("Steam host requested stop", host_stopped);
     log_video_status(&video);
+    media_timing_log();
     if (playback_started && playback_stopped >= playback_started)
         log_stream_rates(&playback_start, &playback_end, playback_stopped - playback_started);
     IHS_SessionDestroy(session);
@@ -605,7 +635,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
     ScreenArea area = screen_area_load();
     unsigned video_profile = load_profile();
     unsigned selected = 0, tab = 0, row = 0;
-    bool pair = false, stats = false;
+    bool pair = false, stats = load_stats_overlay();
     uint64_t animate_until = 0;
     bool desktop = false;
     char host_names[MAX_HOSTS][64];
@@ -663,10 +693,20 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 else return;
                 continue;
             }
+            if (tab != 2 && (pressed & ORBIS_PAD_BUTTON_TRIANGLE)) {
+                stats = !stats;
+                bool saved = save_stats_overlay(stats);
+                snprintf(status, sizeof(status), "Performance overlay: %s%s", stats ? "On" : "Off",
+                         saved ? "" : " (not saved)");
+                continue;
+            }
             if (tab == 2) {
                 if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + 4) % 5;
                 if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % 5;
-                if (accept && row == 2) stats = !stats;
+                if (accept && row == 2) {
+                    stats = !stats;
+                    if (!save_stats_overlay(stats)) snprintf(status, sizeof(status), "Could not save FPS setting.");
+                }
             } else if (tab == 1 && accept) {
                 tab = 2;
                 row = 0;
@@ -736,10 +776,16 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             IHS_ClientConfig session_config = *config;
             session_config.secretKey = paired.secret;
             bool switch_mode = false;
+            unsigned prior_profile = video_profile;
+            bool prior_stats = stats;
             const char *stream_status = play(&session_config, &info, target.hostname, &area,
                                              profiles[video_profile], desktop, &switch_mode, &video_profile, &stats);
             memset(&info, 0, sizeof(info));
             snprintf(status, sizeof(status), "%s", stream_status);
+            if (prior_profile != video_profile && !save_profile(video_profile))
+                snprintf(status, sizeof(status), "Could not save video profile.");
+            if (prior_stats != stats && !save_stats_overlay(stats))
+                snprintf(status, sizeof(status), "Could not save FPS setting.");
             phase = BROWSING;
             next_draw = 0;
             previous = gamepad_buttons();

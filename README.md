@@ -8,9 +8,9 @@ An experimental, unofficial Steam Remote Play client for PlayStation 4 running G
 
 An earlier build was tested by a user on a physical PS4 running system software **13.02** with GoldHEN. Check the release notes for the verification status of each new build.
 
-## 0.2.9 test interface
+## 0.2.10 test interface
 
-Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the six supported profiles. The performance overlay starts off and its toggle lasts until app exit.
+Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the seven supported profiles. Triangle toggles the saved performance overlay. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in startup.log are microseconds. Logging is asynchronous and bounded.
 
 During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
 
@@ -29,6 +29,7 @@ Press **R1** in the host list to cycle profiles. Your selection is saved and app
 | --- | ---: | --- |
 | 720p / 30 FPS (HW) | 6 Mbps | Videodec2 |
 | 720p / 30 FPS | 6 Mbps | FFmpeg |
+| 720p / 60 FPS (HW) | 11 Mbps | Videodec2 |
 | 720p / 60 FPS | 11 Mbps | FFmpeg |
 | 1080p / 30 FPS | 14 Mbps | FFmpeg |
 | 1080p / 60 FPS | 20 Mbps | FFmpeg |

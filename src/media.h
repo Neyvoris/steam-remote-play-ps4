@@ -22,3 +22,5 @@ typedef struct {
 void media_reset_video_status(void);
 MediaVideoStatus media_video_status(void);
 int media_audio_error(void);
+
+void media_timing_log(void);

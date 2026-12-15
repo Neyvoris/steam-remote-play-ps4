@@ -20,7 +20,7 @@ static unsigned draw_buffer_index;
 static int64_t flip = 1;
 enum { DISPLAY_BUFFERS = 3 };
 static int64_t buffer_flips[DISPLAY_BUFFERS];
-static int64_t displayed_flip;
+static int64_t displayed_flip, submitted_flip;
 static uint32_t *buffers[DISPLAY_BUFFERS];
 static int output_width = SCREEN_WIDTH, output_height = SCREEN_HEIGHT;
 static const size_t alignment = 0x200000;
@@ -207,7 +207,7 @@ void screen_shutdown(void)
     memory = NULL;
     reserved = 0;
     draw_buffer_index = 0;
-    displayed_flip = 0;
+    displayed_flip = submitted_flip = 0;
     for (unsigned i = 0; i < DISPLAY_BUFFERS; ++i) buffer_flips[i] = 0;
 }
 
@@ -217,13 +217,57 @@ void screen_output_size(int *width, int *height)
     *height = output_height;
 }
 
-uint32_t *screen_pixels(void)
+// Presentation thread only. Count observed video flips, excluding UI redraws.
+static uint64_t gate_start, last_seen;
+static int64_t video_serial;
+static unsigned gate_peak, gap_peak, shown, history[100], pos;
+
+void screen_timing_reset(void)
 {
-    if (handle < 0) return NULL;
+    gate_start = last_seen = video_serial = 0;
+    gate_peak = gap_peak = shown = pos = 0;
+    memset(history, 0, sizeof(history));
+}
+
+unsigned screen_gate_peak(void)
+{
+    unsigned v = gate_peak;
+    gate_peak = 0;
+    return v;
+}
+
+unsigned screen_gap_peak(void)
+{
+    unsigned v = gap_peak;
+    gap_peak = 0;
+    return v;
+}
+
+unsigned screen_shown(void) { return shown; }
+
+static void update_displayed_flip(void)
+{
     OrbisVideoOutFlipStatus status = {0};
     if (sceVideoOutGetFlipStatus(handle, &status) >= 0 &&
         status.flipArg > displayed_flip && status.flipArg < flip)
         displayed_flip = status.flipArg;
+    if (video_serial && displayed_flip >= video_serial) {
+        if (displayed_flip == video_serial) {
+            uint64_t now = sceKernelGetProcessTime();
+            if (last_seen) {
+                unsigned gap = (unsigned)(now - last_seen);
+                if (gap > gap_peak) gap_peak = gap;
+                history[pos++ % 100] = gap;
+            }
+            last_seen = now;
+            ++shown;
+        }
+        video_serial = 0;
+    }
+}
+
+static uint32_t *free_buffer(void)
+{
     for (unsigned i = 0; i < DISPLAY_BUFFERS; ++i) {
         /* Reuse only buffers that are neither scanned out nor queued. */
         if (buffer_flips[i] == 0 || buffer_flips[i] < displayed_flip) {
@@ -234,14 +278,45 @@ uint32_t *screen_pixels(void)
     return NULL;
 }
 
+uint32_t *screen_pixels(void)
+{
+    if (handle < 0) return NULL;
+    update_displayed_flip();
+    return free_buffer();
+}
+
+uint32_t *screen_next_frame(void)
+{
+    if (handle < 0) return NULL;
+    update_displayed_flip();
+    if (submitted_flip > displayed_flip) {
+        if (!gate_start) gate_start = sceKernelGetProcessTime();
+        return NULL;
+    }
+    if (gate_start) {
+        unsigned elapsed = (unsigned)(sceKernelGetProcessTime() - gate_start);
+        if (elapsed > gate_peak) gate_peak = elapsed;
+        gate_start = 0;
+    }
+    return free_buffer();
+}
+
 int screen_present(void)
 {
     if (handle < 0) return -1;
     int rc = sceVideoOutSubmitFlip(handle, (int)draw_buffer_index, ORBIS_VIDEO_OUT_FLIP_VSYNC, flip);
     if (rc < 0) return rc;
+    submitted_flip = flip;
     buffer_flips[draw_buffer_index] = flip++;
     (void)sceGnmSubmitDone();
     return 0;
+}
+
+int screen_present_video(bool fresh)
+{
+    int result = screen_present();
+    if (result >= 0 && fresh) video_serial = submitted_flip;
+    return result;
 }
 
 static void rect(uint32_t *fb, int x, int y, int w, int h, uint32_t color)
@@ -274,6 +349,13 @@ void screen_diagnostics_overlay(uint32_t *fb, const char *label)
 {
     rect(fb, 40, 32, 1190, 36, 0xff101010);
     text(fb, 52, 42, 2, 0xffffffff, label);
+    rect(fb, 40, 68, 308, 52, 0xff101010);
+    for (unsigned i = 0; i < 100; ++i) {
+        unsigned gap = history[(pos + i) % 100];
+        int h = gap > 48000 ? 48 : (int)(gap / 1000);
+        if (h) rect(fb, 44 + 3*i, 118-h, 2, h, gap > 40000 ? 0xff7777ff :
+                    gap > 24000 ? 0xff62ccff : 0xffb7e697);
+    }
 }
 
 void screen_calibration_overlay(uint32_t *fb, const ScreenCalibration *calibration)
@@ -441,7 +523,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
     tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4   0.2.9");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.10");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.

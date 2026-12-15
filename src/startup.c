@@ -4,13 +4,58 @@
 #include <orbis/libkernel.h>
 #include <stdint.h>
 
+#include <pthread.h>
+#include <string.h>
+
+// Never hold the queue lock across filesystem operations. A stalled drive
+// may drop diagnostics, but cannot make the presentation loop wait for I/O.
+enum { LOG_CAPACITY = 128 };
+typedef struct { size_t size; char data[256]; } Entry;
+static Entry queue[LOG_CAPACITY];
+static unsigned head, count;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t available;
+static pthread_t writer;
+static bool stopping;
 static int log_fd = -1;
+
+static void *write_log(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        while (!count && !stopping) pthread_cond_wait(&available, &lock);
+        if (!count) {
+            pthread_mutex_unlock(&lock);
+            break;
+        }
+        Entry e = queue[head];
+        head = (head + 1) % LOG_CAPACITY;
+        --count;
+        pthread_mutex_unlock(&lock);
+        for (size_t pos = 0; pos < e.size;) {
+            int n = sceKernelWrite(log_fd, e.data + pos, e.size - pos);
+            if (n <= 0) break;
+            pos += (size_t)n;
+        }
+    }
+    return NULL;
+}
 
 void startup_log_open(void)
 {
     sceKernelMkdir("/data/steam-remote-ps4", 0700);
     log_fd = sceKernelOpen("/data/steam-remote-ps4/startup.log", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    startup_log_step("Steam Remote Play PS4 0.2.8: main entered");
+    if (log_fd < 0) return;
+    stopping = false;
+    bool ready = pthread_cond_init(&available, NULL) == 0;
+    if (!ready || pthread_create(&writer, NULL, write_log, NULL) != 0) {
+        if (ready) pthread_cond_destroy(&available);
+        sceKernelClose(log_fd);
+        log_fd = -1;
+        return;
+    }
+    startup_log_step("Steam Remote Play PS4 0.2.10: main entered");
 }
 
 bool startup_log_available(void)
@@ -28,8 +73,15 @@ static void write_step(const char *name, const char *suffix, size_t suffix_len)
         ++length;
     }
     for (size_t i = 0; i < suffix_len; ++i) line[length + i] = suffix[i];
-    sceKernelWrite(log_fd, line, length + suffix_len);
-    sceKernelFsync(log_fd);
+    pthread_mutex_lock(&lock);
+    if (!stopping && count < LOG_CAPACITY) {
+        Entry *e = &queue[(head + count) % LOG_CAPACITY];
+        e->size = length + suffix_len;
+        memcpy(e->data, line, e->size);
+        ++count;
+        pthread_cond_signal(&available);
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 void startup_log_step(const char *name)
@@ -49,6 +101,14 @@ void startup_log_result(const char *name, int result)
 
 void startup_log_close(void)
 {
-    if (log_fd >= 0) sceKernelClose(log_fd);
+    if (log_fd < 0) return;
+    pthread_mutex_lock(&lock);
+    stopping = true;
+    pthread_cond_signal(&available);
+    pthread_mutex_unlock(&lock);
+    pthread_join(writer, NULL);
+    pthread_cond_destroy(&available);
+    sceKernelFsync(log_fd);
+    sceKernelClose(log_fd);
     log_fd = -1;
 }

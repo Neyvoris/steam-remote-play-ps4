@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
 
 static AVCodecContext *decoder;
 static AVFrame *frame;
@@ -29,27 +30,6 @@ static atomic_uint_fast64_t decode_us;
 static atomic_uint_fast64_t host_framerate;
 static atomic_uint host_framerate_limits;
 static uint64_t render_us;
-/* Keep scaling and repeated-row reads in cacheable memory. */
-_Alignas(64) static uint32_t render_buffer[VIDEO_WIDTH * VIDEO_HEIGHT];
-
-static void copy_to_display(uint32_t *dest, size_t count)
-{
-    if ((uintptr_t)dest & 15) {
-        memcpy(dest, render_buffer, count * sizeof(*dest));
-        return;
-    }
-    size_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        const __m128i *source = (const __m128i *)(render_buffer + i);
-        __m128i *target = (__m128i *)(dest + i);
-        _mm_stream_si128(target, _mm_load_si128(source));
-        _mm_stream_si128(target + 1, _mm_load_si128(source + 1));
-        _mm_stream_si128(target + 2, _mm_load_si128(source + 2));
-        _mm_stream_si128(target + 3, _mm_load_si128(source + 3));
-    }
-    if (i < count) memcpy(dest + i, render_buffer + i, (count - i) * sizeof(*dest));
-    _mm_sfence();
-}
 static unsigned render_attempts;
 static uint64_t session_identity, presentation_serial, previous_present_us;
 static bool prefer_hardware;
@@ -286,8 +266,15 @@ static inline void render_pixels8(uint32_t *output, __m128i y, __m128i u, __m128
         _mm_srai_epi32(_mm_add_epi32(green_high, matrix->bias), 8));
     const __m128i rg = _mm_unpacklo_epi8(_mm_packus_epi16(red, zero), _mm_packus_epi16(green, zero));
     const __m128i ba = _mm_unpacklo_epi8(_mm_packus_epi16(blue, zero), _mm_set1_epi8(-1));
-    _mm_storeu_si128((__m128i *)output, _mm_unpacklo_epi16(rg, ba));
-    _mm_storeu_si128((__m128i *)(output + 4), _mm_unpackhi_epi16(rg, ba));
+    const __m128i first = _mm_unpacklo_epi16(rg, ba), second = _mm_unpackhi_epi16(rg, ba);
+    /* The target is the write-combined VideoOut buffer: stream aligned stores past the cache. */
+    if (((uintptr_t)output & 15) == 0) {
+        _mm_stream_si128((__m128i *)output, first);
+        _mm_stream_si128((__m128i *)(output + 4), second);
+    } else {
+        _mm_storeu_si128((__m128i *)output, first);
+        _mm_storeu_si128((__m128i *)(output + 4), second);
+    }
 }
 
 static void save_image(AVFrame *source)
@@ -306,13 +293,157 @@ static void save_image(AVFrame *source)
     pthread_mutex_unlock(&video_lock);
 }
 
+/* Frame conversion writes straight into the display buffer, split into row
+ * bands across a small worker pool. Rows are independent, so every band only
+ * writes its own rows and never reads the (write-combined) target back. */
+typedef struct {
+    uint32_t *pixels;
+    const AVFrame *source;
+    int output_width, output_height, width, height;
+    int x_start, x_end, y_start, y_end, scaled_left, scaled_top, scaled_height;
+    int chroma_step, luma_scale, luma_bias;
+    bool semiplanar, contiguous;
+    ColorMatrix matrix;
+    int horizontal[VIDEO_WIDTH];
+} RenderJob;
+
+static RenderJob render_job;
+
+static void render_rows(const RenderJob *job, int row_begin, int row_end)
+{
+    const AVFrame *source = job->source;
+    const int output_width = job->output_width, x_start = job->x_start, x_end = job->x_end;
+    uint8_t scaled_luma[VIDEO_WIDTH], scaled_cb[VIDEO_WIDTH], scaled_cr[VIDEO_WIDTH];
+    int previous_chroma_row = -1;
+    for (int y = row_begin; y < row_end; ++y) {
+        uint32_t *dest = job->pixels + (size_t)y * output_width;
+        if (y < job->y_start || y >= job->y_end) {
+            memset(dest, 0, (size_t)output_width * sizeof(*dest));
+            continue;
+        }
+        const int sy = (int)((int64_t)(y - job->scaled_top) * job->height / job->scaled_height);
+        const uint8_t *luma = source->data[0] + sy * source->linesize[0];
+        const uint8_t *cb = source->data[1] + (sy / 2) * source->linesize[1];
+        const uint8_t *cr = job->semiplanar ? cb + 1 : source->data[2] + (sy / 2) * source->linesize[2];
+        if (x_start) memset(dest, 0, (size_t)x_start * sizeof(*dest));
+        if (x_end < output_width) memset(dest + x_end, 0, (size_t)(output_width - x_end) * sizeof(*dest));
+        int x = x_start;
+        if (job->contiguous) {
+            for (; x + 8 <= x_end; x += 8) {
+                const int sx = x - job->scaled_left;
+                __m128i u, v;
+                if (job->semiplanar) {
+                    const __m128i pairs = _mm_loadl_epi64((const __m128i *)(cb + sx));
+                    u = _mm_packus_epi16(_mm_and_si128(pairs, _mm_set1_epi16(255)), _mm_setzero_si128());
+                    v = _mm_packus_epi16(_mm_srli_epi16(pairs, 8), _mm_setzero_si128());
+                } else {
+                    u = load_chroma4(cb + sx / 2);
+                    v = load_chroma4(cr + sx / 2);
+                }
+                render_pixels8(dest + x, _mm_loadl_epi64((const __m128i *)(luma + sx)),
+                               _mm_unpacklo_epi8(u, u), _mm_unpacklo_epi8(v, v), &job->matrix);
+            }
+        } else {
+            for (int i = x_start; i < x_end; ++i) scaled_luma[i] = luma[job->horizontal[i]];
+            if (sy / 2 != previous_chroma_row) {
+                for (int i = x_start; i < x_end; ++i) {
+                    const int chroma = job->horizontal[i] / 2 * job->chroma_step;
+                    scaled_cb[i] = cb[chroma];
+                    scaled_cr[i] = cr[chroma];
+                }
+                previous_chroma_row = sy / 2;
+            }
+            for (; x + 8 <= x_end; x += 8) {
+                render_pixels8(dest + x, _mm_loadl_epi64((const __m128i *)(scaled_luma + x)),
+                               _mm_loadl_epi64((const __m128i *)(scaled_cb + x)),
+                               _mm_loadl_epi64((const __m128i *)(scaled_cr + x)), &job->matrix);
+            }
+        }
+        for (; x < x_end; ++x) {
+            int sx = job->horizontal[x];
+            int chroma = (sx / 2) * job->chroma_step;
+            int u = cb[chroma] - 128, v = cr[chroma] - 128;
+            int yy = job->luma_scale * luma[sx] - job->luma_bias;
+            unsigned red = clip_byte((yy + 459 * v + 128) >> 8);
+            unsigned green = clip_byte((yy - 55 * u - 136 * v + 128) >> 8);
+            unsigned blue = clip_byte((yy + 541 * u + 128) >> 8);
+            dest[x] = 0xff000000u | blue << 16 | green << 8 | red;
+        }
+    }
+    _mm_sfence();
+}
+
+enum { RENDER_WORKERS = 3, RENDER_STACK_BYTES = 256 * 1024 };
+static pthread_mutex_t render_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t render_start, render_done;
+static pthread_t render_threads[RENDER_WORKERS];
+static unsigned render_workers, render_generation, render_pending;
+static bool render_pool_tried;
+
+// Share small row ranges. A worker that wakes late can skip an entire
+// generation. Only threads actually writing pixels participate in the fence.
+static int next_row, end_row;
+static unsigned peak_worker_us, peak_render_us, peak_submit_us;
+
+static void render_ranges(void)
+{
+    // Enter and return with render_lock held.
+    while (next_row < end_row) {
+        const int first = next_row;
+        next_row += 48;
+        int last = next_row < end_row ? next_row : end_row;
+        ++render_pending;
+        pthread_mutex_unlock(&render_lock);
+        render_rows(&render_job, first, last);
+        pthread_mutex_lock(&render_lock);
+        if (--render_pending == 0 && next_row >= end_row)
+            pthread_cond_signal(&render_done);
+    }
+}
+
+static void *render_worker(void *argument)
+{
+    (void)argument;
+    unsigned seen = 0;
+    pthread_mutex_lock(&render_lock);
+    for (;;) {
+        while (render_generation == seen) pthread_cond_wait(&render_start, &render_lock);
+        seen = render_generation;
+        render_ranges();
+    }
+    return NULL;
+}
+
+/* Workers live for the whole app. If any cannot start, render with fewer bands. */
+static void render_pool_start(void)
+{
+    if (render_pool_tried) return;
+    render_pool_tried = true;
+    if (pthread_cond_init(&render_start, NULL) != 0) return;
+    if (pthread_cond_init(&render_done, NULL) != 0) {
+        pthread_cond_destroy(&render_start);
+        return;
+    }
+    pthread_attr_t attributes;
+    const bool sized = pthread_attr_init(&attributes) == 0;
+    if (sized) pthread_attr_setstacksize(&attributes, RENDER_STACK_BYTES);
+    while (render_workers < RENDER_WORKERS) {
+        void *band = (void *)(uintptr_t)(render_workers + 1);
+        if (pthread_create(&render_threads[render_workers], sized ? &attributes : NULL, render_worker, band) != 0)
+            break;
+        ++render_workers;
+    }
+    if (sized) pthread_attr_destroy(&attributes);
+    startup_log_result("Frame conversion threads", (int)render_workers + 1);
+}
+
 static void render_image(uint32_t *pixels, const AVFrame *source, ScreenArea area, const float *cursor)
 {
+    RenderJob *job = &render_job;
     const int width = source->width, height = source->height;
     int output_width, output_height;
     screen_output_size(&output_width, &output_height);
     area = screen_output_area(area, output_width, output_height);
-    const bool semiplanar = source->format == AV_PIX_FMT_NV12;
     const AVRational sample_aspect = source->sample_aspect_ratio;
     int aspect_width = width, aspect_height = height;
     if (sample_aspect.num > 0 && sample_aspect.den > 0 && sample_aspect.num != sample_aspect.den) {
@@ -329,84 +460,55 @@ static void render_image(uint32_t *pixels, const AVFrame *source, ScreenArea are
     const int top = scaled.top > area.top ? scaled.top : area.top;
     const int right = scaled.right < area.right ? scaled.right : area.right;
     const int bottom = scaled.bottom < area.bottom ? scaled.bottom : area.bottom;
-    const int x_start = left > 0 ? left : 0, y_start = top > 0 ? top : 0;
-    const int x_end = right < output_width ? right : output_width;
-    const int y_end = bottom < output_height ? bottom : output_height;
-    const int scaled_width = scaled.right - scaled.left, scaled_height = scaled.bottom - scaled.top;
-    memset(pixels, 0, (size_t)y_start * output_width * sizeof(*pixels));
-    memset(pixels + y_end * output_width, 0, (size_t)(output_height - y_end) * output_width * sizeof(*pixels));
+    const int scaled_width = scaled.right - scaled.left;
     const bool full_range = source->color_range == AVCOL_RANGE_JPEG;
-    const int luma_scale = full_range ? 256 : 298;
-    const int luma_bias = full_range ? 0 : 298 * 16;
-    const int chroma_step = semiplanar ? 2 : 1;
-    const ColorMatrix matrix = {
+    job->pixels = pixels;
+    job->source = source;
+    job->output_width = output_width;
+    job->output_height = output_height;
+    job->width = width;
+    job->height = height;
+    job->x_start = left > 0 ? left : 0;
+    job->y_start = top > 0 ? top : 0;
+    job->x_end = right < output_width ? right : output_width;
+    job->y_end = bottom < output_height ? bottom : output_height;
+    job->scaled_left = scaled.left;
+    job->scaled_top = scaled.top;
+    job->scaled_height = scaled.bottom - scaled.top;
+    job->semiplanar = source->format == AV_PIX_FMT_NV12;
+    job->chroma_step = job->semiplanar ? 2 : 1;
+    job->luma_scale = full_range ? 256 : 298;
+    job->luma_bias = full_range ? 0 : 298 * 16;
+    const int luma_scale = job->luma_scale;
+    job->matrix = (ColorMatrix){
         .red = _mm_setr_epi16(luma_scale, 459, luma_scale, 459, luma_scale, 459, luma_scale, 459),
         .blue = _mm_setr_epi16(luma_scale, 541, luma_scale, 541, luma_scale, 541, luma_scale, 541),
         .green_uv = _mm_setr_epi16(-55, -136, -55, -136, -55, -136, -55, -136),
         .luma = _mm_setr_epi16(luma_scale, 0, luma_scale, 0, luma_scale, 0, luma_scale, 0),
-        .bias = _mm_set1_epi32(128 - luma_bias)
+        .bias = _mm_set1_epi32(128 - job->luma_bias)
     };
-    int horizontal[VIDEO_WIDTH];
-    uint8_t scaled_luma[VIDEO_WIDTH], scaled_cb[VIDEO_WIDTH], scaled_cr[VIDEO_WIDTH];
-    const bool contiguous = width == scaled_width && (x_start - scaled.left) % 2 == 0;
-    for (int x = x_start; x < x_end; ++x)
-        horizontal[x] = (int)((int64_t)(x - scaled.left) * width / scaled_width);
-    int previous_sy = -2;
-    for (int y = y_start; y < y_end; ++y) {
-        const int sy = (int)((int64_t)(y - scaled.top) * height / scaled_height);
-        uint32_t *dest = pixels + y * output_width;
-        if (sy == previous_sy) {
-            memcpy(dest, dest - output_width, (size_t)output_width * sizeof(*dest));
-            continue;
-        }
-        const uint8_t *luma = source->data[0] + sy * source->linesize[0];
-        const uint8_t *cb = source->data[1] + (sy / 2) * source->linesize[1];
-        const uint8_t *cr = semiplanar ? cb + 1 : source->data[2] + (sy / 2) * source->linesize[2];
-        if (x_start) memset(dest, 0, (size_t)x_start * sizeof(*pixels));
-        if (x_end < output_width) memset(dest + x_end, 0, (size_t)(output_width - x_end) * sizeof(*pixels));
-        int x = x_start;
-        if (contiguous) {
-            for (; x + 8 <= x_end; x += 8) {
-                const int sx = x - scaled.left;
-                __m128i u, v;
-                if (semiplanar) {
-                    const __m128i pairs = _mm_loadl_epi64((const __m128i *)(cb + sx));
-                    u = _mm_packus_epi16(_mm_and_si128(pairs, _mm_set1_epi16(255)), _mm_setzero_si128());
-                    v = _mm_packus_epi16(_mm_srli_epi16(pairs, 8), _mm_setzero_si128());
-                } else {
-                    u = load_chroma4(cb + sx / 2);
-                    v = load_chroma4(cr + sx / 2);
-                }
-                render_pixels8(dest + x, _mm_loadl_epi64((const __m128i *)(luma + sx)),
-                               _mm_unpacklo_epi8(u, u), _mm_unpacklo_epi8(v, v), &matrix);
-            }
-        } else {
-            for (int i = x_start; i < x_end; ++i) scaled_luma[i] = luma[horizontal[i]];
-            if (sy / 2 != previous_sy / 2) {
-                for (int i = x_start; i < x_end; ++i) {
-                    const int chroma = horizontal[i] / 2 * chroma_step;
-                    scaled_cb[i] = cb[chroma];
-                    scaled_cr[i] = cr[chroma];
-                }
-            }
-            for (; x + 8 <= x_end; x += 8) {
-                render_pixels8(dest + x, _mm_loadl_epi64((const __m128i *)(scaled_luma + x)),
-                               _mm_loadl_epi64((const __m128i *)(scaled_cb + x)),
-                               _mm_loadl_epi64((const __m128i *)(scaled_cr + x)), &matrix);
-            }
-        }
-        previous_sy = sy;
-        for (; x < x_end; ++x) {
-            int sx = horizontal[x];
-            int chroma = (sx / 2) * chroma_step;
-            int u = cb[chroma] - 128, v = cr[chroma] - 128;
-            int yy = luma_scale * luma[sx] - luma_bias;
-            unsigned red = clip_byte((yy + 459 * v + 128) >> 8);
-            unsigned green = clip_byte((yy - 55 * u - 136 * v + 128) >> 8);
-            unsigned blue = clip_byte((yy + 541 * u + 128) >> 8);
-            dest[x] = 0xff000000u | blue << 16 | green << 8 | red;
-        }
+    job->contiguous = width == scaled_width && (job->x_start - scaled.left) % 2 == 0;
+    for (int x = job->x_start; x < job->x_end; ++x)
+        job->horizontal[x] = (int)((int64_t)(x - scaled.left) * width / scaled_width);
+
+    if (!render_workers) {
+        render_rows(job, 0, output_height);
+    } else {
+        pthread_mutex_lock(&render_lock);
+        next_row = 0;
+        end_row = output_height;
+        ++render_generation;
+        pthread_cond_broadcast(&render_start);
+        render_ranges();
+        uint64_t wait = sceKernelGetProcessTime();
+        while (render_pending) pthread_cond_wait(&render_done, &render_lock);
+        pthread_mutex_unlock(&render_lock);
+        unsigned elapsed = (unsigned)(sceKernelGetProcessTime() - wait);
+        if (elapsed > peak_worker_us) peak_worker_us = elapsed;
     }
+    const int scaled_height = job->scaled_height;
+    const int x_start = job->x_start, x_end = job->x_end;
+    const int y_start = job->y_start, y_end = job->y_end;
     if (cursor) {
         const int x = scaled.left + (int)(cursor[0] * scaled_width);
         const int y = scaled.top + (int)(cursor[1] * scaled_height);
@@ -533,7 +635,9 @@ static IHS_StreamVideoSubmitResult video_submit(IHS_Session *session, const IHS_
 
 bool media_present(ScreenArea area, const ScreenCalibration *calibration, bool redraw, const char *diagnostics, const float *cursor)
 {
-    uint32_t *pixels = screen_pixels();
+    /* Draw only when no earlier flip is still queued, so the newest frame wins
+     * at each vsync instead of waiting behind older frames. */
+    uint32_t *pixels = screen_next_frame();
     if (!pixels) return false;
     if (pthread_mutex_trylock(&video_lock) != 0) return false;
     bool ready = video_ready;
@@ -550,17 +654,19 @@ bool media_present(ScreenArea area, const ScreenCalibration *calibration, bool r
     IHS_FrameTicket *ticket = frame_pending ? frame_ticket(display_frame) : NULL;
     const uint64_t upload_start = ticket ? frame_clock_us() : 0;
     uint64_t start = sceKernelGetProcessTime();
-    render_image(render_buffer, display_frame, area, cursor);
-    render_us += sceKernelGetProcessTime() - start;
+    render_image(pixels, display_frame, area, cursor);
+    unsigned cost = (unsigned)(sceKernelGetProcessTime() - start);
+    render_us += cost;
+    if (cost > peak_render_us) peak_render_us = cost;
     ++render_attempts;
-    if (calibration) screen_calibration_overlay(render_buffer, calibration);
-    if (diagnostics) screen_diagnostics_overlay(render_buffer, diagnostics);
-    if (!calibration) screen_sheet_draw(render_buffer);
-    int width, height;
-    screen_output_size(&width, &height);
-    copy_to_display(pixels, (size_t)width * height);
+    if (calibration) screen_calibration_overlay(pixels, calibration);
+    if (diagnostics) screen_diagnostics_overlay(pixels, diagnostics);
+    if (!calibration) screen_sheet_draw(pixels);
     const uint64_t upload_end = ticket ? frame_clock_us() : 0;
-    int result = screen_present();
+    uint64_t submit = sceKernelGetProcessTime();
+    int result = screen_present_video(frame_pending);
+    unsigned submit_us = (unsigned)(sceKernelGetProcessTime() - submit);
+    if (submit_us > peak_submit_us) peak_submit_us = submit_us;
     if (result < 0) {
         atomic_store(&display_error, result);
         return false;
@@ -736,6 +842,9 @@ bool media_attach(IHS_Session *session, bool hardware)
     static const IHS_StreamAudioCallbacks audio = {
         .start = audio_start, .submit = audio_submit, .stop = audio_stop
     };
+    peak_worker_us = peak_render_us = peak_submit_us = 0;
+    screen_timing_reset();
+    render_pool_start();
     latest_frame = av_frame_alloc();
     display_frame = av_frame_alloc();
     prefer_hardware = hardware;
@@ -746,4 +855,13 @@ bool media_attach(IHS_Session *session, bool hardware)
     IHS_SessionSetVideoCallbacks(session, &video, NULL);
     IHS_SessionSetAudioCallbacks(session, &audio, NULL);
     return true;
+}
+
+void media_timing_log(void)
+{
+    char line[180];
+    snprintf(line, sizeof(line), "Peak us: render %u, worker tail %u, submit %u, flip gate %u, frame gap %u",
+             peak_render_us, peak_worker_us, peak_submit_us, screen_gate_peak(), screen_gap_peak());
+    startup_log_step(line);
+    peak_worker_us = peak_render_us = peak_submit_us = 0;
 }

@@ -36,3 +36,10 @@ ScreenArea screen_video_area(ScreenArea area, int aspect_width, int aspect_heigh
 void screen_diagnostics_overlay(uint32_t *pixels, const char *label);
 void screen_calibration_overlay(uint32_t *pixels, const ScreenCalibration *calibration);
 bool screen_calibration_preview(const ScreenCalibration *calibration);
+
+uint32_t *screen_next_frame(void);
+int screen_present_video(bool fresh);
+void screen_timing_reset(void);
+unsigned screen_gate_peak(void);
+unsigned screen_gap_peak(void);
+unsigned screen_shown(void);
