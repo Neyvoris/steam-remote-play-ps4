@@ -673,6 +673,7 @@ void screen_sheet_draw(uint32_t *f)
         tv_text(f,x+71,top+8,22,x+375,c,sheet.settings?options[i]:items[i]);
     }
     box(f,x+6,y+119+target+offset,4,22,2,focus);
-    if(sheet.settings)tv_text(f,x+22,y+h-40,18,x+385,ink,"X  Change profile / toggle     O  Back");
+    if(sheet.settings)tv_text(f,x+22,y+h-40,18,x+385,ink,
+        sheet.row==1?"X   Toggle FPS graph    O   Back":sheet.row==2?"X   Back     O   Back":"X   Next profile     O   Back");
     else hints(f,x+23,y+h-37,true);
 }

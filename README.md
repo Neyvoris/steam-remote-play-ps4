@@ -10,7 +10,7 @@ An earlier build was tested by a user on a physical PS4 running system software 
 
 ## 0.2.10 test interface
 
-Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the seven supported profiles. Triangle toggles the saved performance overlay. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in startup.log are microseconds. Logging is asynchronous and bounded.
+Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the seven supported profiles. Diagnostics always start off. Open the two-finger menu and choose Stream settings > Performance overlay to toggle the FPS counters and graph for this app run. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in startup.log are microseconds. Logging is asynchronous and bounded.
 
 During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
 
@@ -45,7 +45,7 @@ Version 0.2.4 defaults to **Fit** and applies it automatically as the incoming f
 
 ## Diagnostics
 
-The in-stream overlay shows the current decoder (**HW**, **SW**, or **SW fallback**) and the rates for frames received (**RX**), decoded (**DEC**), and submitted to VideoOut (**OUT**). It also shows average video packet processing and frame preparation times in microseconds. In 0.2.2 and later, the frame preparation time excludes the final copy to the display buffer. **LOG open** means the log file was opened successfully.
+The in-stream overlay shows the current decoder (**HW**, **SW**, or **SW fallback**) and the rates for frames received (**RX**), decoded (**DEC**), and submitted to VideoOut (**OUT**). It also shows average video packet processing and frame preparation times in microseconds. Frame preparation includes conversion directly into the display buffer.
 
 The PS4 log at `/data/steam-remote-ps4/startup.log` records connection stages, decoder fallback errors, and periodic frame rates. If RX drops, compare that interval with `logs/streaming_log.txt` in the Steam installation on your PC. If RX and DEC stay steady while OUT drops, investigate the PS4 display path. Share relevant log excerpts without pairing files.
 

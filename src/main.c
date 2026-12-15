@@ -36,8 +36,6 @@ static const StreamProfile profiles[PROFILE_COUNT] = {
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
-static const char stats_path[] = "/data/steam-remote-ps4/stats-overlay.txt";
-static const char stats_temp[] = "/data/steam-remote-ps4/stats-overlay.tmp";
 typedef enum { EVENT_NONE, EVENT_AUTHORIZED, EVENT_AUTH_FAILED, EVENT_STREAM_READY, EVENT_STREAM_FAILED } Event;
 typedef enum { BROWSING, REQUESTING, PAIRING } MenuPhase;
 typedef struct {
@@ -206,27 +204,6 @@ static bool save_profile(unsigned profile)
     if (fclose(file) != 0) ok = false;
     if (ok && rename(profile_temp, profile_path) == 0) return true;
     remove(profile_temp);
-    return false;
-}
-
-/* The developer stats overlay is off unless turned on from the host menu. */
-static bool load_stats_overlay(void)
-{
-    FILE *file = fopen(stats_path, "r");
-    if (!file) return false;
-    int value = fgetc(file);
-    fclose(file);
-    return value == '1';
-}
-
-static bool save_stats_overlay(bool enabled)
-{
-    FILE *file = fopen(stats_temp, "w");
-    if (!file) return false;
-    bool ok = fprintf(file, "%d\n", enabled ? 1 : 0) > 0;
-    if (fclose(file) != 0) ok = false;
-    if (ok && rename(stats_temp, stats_path) == 0) return true;
-    remove(stats_temp);
     return false;
 }
 
@@ -635,7 +612,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
     ScreenArea area = screen_area_load();
     unsigned video_profile = load_profile();
     unsigned selected = 0, tab = 0, row = 0;
-    bool pair = false, stats = load_stats_overlay();
+    bool pair = false, stats = false;
     uint64_t animate_until = 0;
     bool desktop = false;
     char host_names[MAX_HOSTS][64];
@@ -693,19 +670,11 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 else return;
                 continue;
             }
-            if (tab != 2 && (pressed & ORBIS_PAD_BUTTON_TRIANGLE)) {
-                stats = !stats;
-                bool saved = save_stats_overlay(stats);
-                snprintf(status, sizeof(status), "Performance overlay: %s%s", stats ? "On" : "Off",
-                         saved ? "" : " (not saved)");
-                continue;
-            }
             if (tab == 2) {
                 if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + 4) % 5;
                 if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % 5;
                 if (accept && row == 2) {
                     stats = !stats;
-                    if (!save_stats_overlay(stats)) snprintf(status, sizeof(status), "Could not save FPS setting.");
                 }
             } else if (tab == 1 && accept) {
                 tab = 2;
@@ -777,15 +746,12 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             session_config.secretKey = paired.secret;
             bool switch_mode = false;
             unsigned prior_profile = video_profile;
-            bool prior_stats = stats;
             const char *stream_status = play(&session_config, &info, target.hostname, &area,
                                              profiles[video_profile], desktop, &switch_mode, &video_profile, &stats);
             memset(&info, 0, sizeof(info));
             snprintf(status, sizeof(status), "%s", stream_status);
             if (prior_profile != video_profile && !save_profile(video_profile))
                 snprintf(status, sizeof(status), "Could not save video profile.");
-            if (prior_stats != stats && !save_stats_overlay(stats))
-                snprintf(status, sizeof(status), "Could not save FPS setting.");
             phase = BROWSING;
             next_draw = 0;
             previous = gamepad_buttons();
