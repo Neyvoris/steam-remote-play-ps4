@@ -110,7 +110,7 @@ typedef struct {
 } DirectMemory;
 
 enum {
-    PAGE_BYTES = 65536, PIPELINE_DEPTH = 2, ACCESS_UNIT_SLOTS = PIPELINE_DEPTH + 1,
+    PAGE_BYTES = 65536, MAX_DEPTH = 2, ACCESS_UNIT_SLOTS = MAX_DEPTH + 1,
     SURFACE_SLOTS = 8, MAX_AU_BYTES = 2 * 1024 * 1024, MAX_PARAMETERS = 64 * 1024
 };
 static DecoderApi api;
@@ -292,8 +292,9 @@ static int create_compute_queue(Ps4VideoDecoder *state)
 }
 
 int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
-                   const uint8_t *parameters, size_t parameter_size)
+                   const uint8_t *parameters, size_t parameter_size, unsigned depth)
 {
+    if (!depth || depth > MAX_DEPTH) return AVERROR(EINVAL);
     if (native_failed_to_close || width <= 0 || height <= 0 || width > VIDEO_WIDTH || height > VIDEO_HEIGHT)
         return AVERROR(ENOSYS);
     Ps4VideoDecoder *state = calloc(1, sizeof(*state));
@@ -309,7 +310,7 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     const DecoderConfig config = {
         .size = sizeof(config), .resource_type = 1, .codec = 1, .profile = 100, .level = 51,
         .width = VIDEO_WIDTH, .height = (VIDEO_HEIGHT + 15) & ~15, .reference_frames = 4,
-        .depth = PIPELINE_DEPTH, .queue = state->queue, .affinity = 0x3f, .priority = 700,
+        .depth = depth, .queue = state->queue, .affinity = 0x3f, .priority = 700,
         .progressive = true
     };
     DecoderMemory memory = {.size = sizeof(memory)};
@@ -399,20 +400,33 @@ static void copy_gpu_plane(uint8_t *dest, int stride, const uint8_t *src, int pi
     for (int y = 0; y < rows; ++y) {
         int x = 0;
         if (aligned) {
+            // Read a full cache line before issuing the cached writes.
+            for (; x + 64 <= width; x += 64) {
+                __m128i *in = (__m128i *)(uintptr_t)(src + x);
+                __m128i a = _mm_stream_load_si128(in);
+                __m128i b = _mm_stream_load_si128(in + 1);
+                __m128i c = _mm_stream_load_si128(in + 2);
+                __m128i d = _mm_stream_load_si128(in + 3);
+                _mm_storeu_si128((__m128i *)(dest+x), a);
+                _mm_storeu_si128((__m128i *)(dest+x+16), b);
+                _mm_storeu_si128((__m128i *)(dest+x+32), c);
+                _mm_storeu_si128((__m128i *)(dest+x+48), d);
+            }
             for (; x + 16 <= width; x += 16) {
                 __m128i bytes = _mm_stream_load_si128((__m128i *)(uintptr_t)(src + x));
                 _mm_storeu_si128((__m128i *)(dest + x), bytes);
             }
         }
-        memcpy(dest + x, src + x, (size_t)(width - x));
+        if (x < width) memcpy(dest + x, src + x, (size_t)(width - x));
         dest += stride;
         src += pitch;
     }
 }
 
 int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
-                     uint64_t sequence, bool keyframe, AVFrame *image)
+                     uint64_t sequence, bool keyframe, AVFrame *image, Ps4DecodeTiming *timing)
 {
+    *timing = (Ps4DecodeTiming){0};
     if (!data || !size || size > MAX_AU_BYTES) return AVERROR_INVALIDDATA;
     uint8_t *bytes = state->inputs.mapping + state->input_index * state->input_stride;
     int length = make_access_unit(state, bytes, data, size, keyframe);
@@ -424,7 +438,9 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
                               .data = state->surfaces.mapping + state->surface_index * state->surface_stride};
     state->surface_index = (state->surface_index + 1) % SURFACE_SLOTS;
     DecoderOutput output = {.size = sizeof(output)};
+    uint64_t begin = sceKernelGetProcessTime();
     int error = api.decode(state->decoder, &input, &surface, &output);
+    timing->api_us = (unsigned)(sceKernelGetProcessTime() - begin);
     if (error) return error < 0 ? error : AVERROR(EIO);
     if (output.damaged) return AVERROR_INVALIDDATA;
     if (!output.valid) return 0;
@@ -490,7 +506,9 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
     image->linesize[0] = image->linesize[1] = state->row_stride;
     const uint8_t *luma = (const uint8_t *)output.data + (size_t)top * pitch + left;
     const uint8_t *chroma = (const uint8_t *)output.data + y_bytes + (size_t)(top / 2) * pitch + left;
+    begin = sceKernelGetProcessTime();
     copy_gpu_plane(image->data[0], state->row_stride, luma, pitch, (int)width, (int)height);
     copy_gpu_plane(image->data[1], state->row_stride, chroma, pitch, (int)chroma_width, (height + 1) / 2);
+    timing->copy_us = (unsigned)(sceKernelGetProcessTime() - begin);
     return 1;
 }

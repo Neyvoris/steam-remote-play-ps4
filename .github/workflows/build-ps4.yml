@@ -2,7 +2,7 @@ name: Build PS4 package
 on:
   workflow_dispatch:
   push:
-    branches: [test/mint-60fps]
+    branches: [test/hw-depth-011]
 permissions:
   contents: read
 jobs:

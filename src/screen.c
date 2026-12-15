@@ -348,7 +348,14 @@ static void text(uint32_t *fb, int x, int y, int scale, uint32_t color, const ch
 void screen_diagnostics_overlay(uint32_t *fb, const char *label)
 {
     rect(fb, 40, 32, 1190, 36, 0xff101010);
-    text(fb, 52, 42, 2, 0xffffffff, label);
+    const char *extra = strchr(label, '\n');
+    if (extra) {
+        char first[78];
+        snprintf(first, sizeof(first), "%.*s", (int)(extra-label), label);
+        text(fb, 52, 42, 2, 0xffffffff, first);
+        rect(fb, 40, 120, 1190, 36, 0xff101010);
+        text(fb, 52, 130, 2, 0xffb7e697, extra+1);
+    } else text(fb, 52, 42, 2, 0xffffffff, label);
     rect(fb, 40, 68, 308, 52, 0xff101010);
     for (unsigned i = 0; i < 100; ++i) {
         unsigned gap = history[(pos + i) % 100];
@@ -523,7 +530,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
     tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.10");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.11");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.

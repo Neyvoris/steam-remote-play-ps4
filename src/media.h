@@ -5,7 +5,7 @@
 
 enum { VIDEO_DECODER_THREADS = 3 };
 
-bool media_attach(IHS_Session *session, bool hardware);
+bool media_attach(IHS_Session *session, unsigned depth);
 bool media_present(ScreenArea area, const ScreenCalibration *calibration, bool redraw, const char *diagnostics, const float *cursor);
 void media_discard(void);
 
@@ -23,4 +23,5 @@ void media_reset_video_status(void);
 MediaVideoStatus media_video_status(void);
 int media_audio_error(void);
 
+void media_hw_label(char *label, unsigned capacity);
 void media_timing_log(void);

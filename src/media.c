@@ -32,7 +32,8 @@ static atomic_uint host_framerate_limits;
 static uint64_t render_us;
 static unsigned render_attempts;
 static uint64_t session_identity, presentation_serial, previous_present_us;
-static bool prefer_hardware;
+static unsigned prefer_hardware;
+static atomic_uint active_depth;
 static atomic_bool hardware_active, hardware_fallback;
 static atomic_int hardware_error;
 static Ps4VideoDecoder *native_decoder;
@@ -40,11 +41,62 @@ static Ps4VideoDecoder *native_decoder;
 static IHS_StreamVideoConfig current_video;
 enum { MAX_NATIVE_PENDING = 24 };
 static struct {
-    uint64_t sequence;
+    uint64_t sequence, started;
     AVBufferRef *reference;
 } native_pending[MAX_NATIVE_PENDING];
 static unsigned native_pending_count;
 static uint64_t native_sequence;
+typedef struct {
+    uint64_t since, api, copy, age;
+    unsigned calls, frames, empty, fifo, reordered, lag, pending;
+    unsigned max_api, max_copy, max_age;
+} HwSample;
+static HwSample hw;
+static pthread_mutex_t metrics_lock = PTHREAD_MUTEX_INITIALIZER;
+static char last_sample[96];
+
+void media_hw_label(char *label, unsigned capacity)
+{
+    pthread_mutex_lock(&metrics_lock);
+    snprintf(label, capacity, "%s", last_sample);
+    pthread_mutex_unlock(&metrics_lock);
+}
+
+static void record_hw(Ps4DecodeTiming t, bool output, unsigned age, unsigned lag,
+                      bool fifo, bool reordered)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    hw.calls++;
+    hw.api += t.api_us;
+    if (t.api_us > hw.max_api) hw.max_api = t.api_us;
+    if (output) {
+        hw.frames++;
+        hw.copy += t.copy_us;
+        hw.age += age;
+        hw.fifo += fifo;
+        hw.reordered += reordered;
+        if (lag > hw.lag) hw.lag = lag;
+        if (age > hw.max_age) hw.max_age = age;
+        if (t.copy_us > hw.max_copy) hw.max_copy = t.copy_us;
+    } else ++hw.empty;
+    if (native_pending_count > hw.pending) hw.pending = native_pending_count;
+    if (now - hw.since < 1000000) return;
+    unsigned n = hw.frames ? hw.frames : 1;
+    unsigned api = (unsigned)(hw.api / hw.calls), copy = (unsigned)(hw.copy / n);
+    unsigned total = (unsigned)(hw.age / n);
+    char line[230];
+    snprintf(line, sizeof(line),
+        "HW%u us avg/max: api %u/%u copy %u/%u age %u/%u calls %u out %u buffered %u peakPending %u maxLag %u fifo %u reordered %u",
+        atomic_load(&active_depth), api, hw.max_api, copy, hw.max_copy, total, hw.max_age,
+        hw.calls, hw.frames, hw.empty, hw.pending, hw.lag, hw.fifo, hw.reordered);
+    startup_log_step(line);
+    pthread_mutex_lock(&metrics_lock);
+    snprintf(last_sample, sizeof(last_sample), "HW%u API %u COPY %u AGE %u us Q %u LAG %u FIFO %u",
+             atomic_load(&active_depth), api, copy, total, hw.pending, hw.lag, hw.fifo);
+    pthread_mutex_unlock(&metrics_lock);
+    hw = (HwSample){.since = now};
+}
+
 
 void media_reset_video_status(void)
 {
@@ -205,8 +257,20 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
     if (!frame) return AVERROR(ENOMEM);
     if (prefer_hardware && !atomic_load(&hardware_fallback) && config->codec == IHS_StreamVideoCodecH264) {
         int result = ps4_video_open(&native_decoder, (int)config->width, (int)config->height,
-                                    config->codecData, config->codecDataLen);
+                                    config->codecData, config->codecDataLen, prefer_hardware);
+        unsigned actual = prefer_hardware;
+        if (result && actual == 1) {
+            startup_log_result("Videodec2 HW1 init failed, retry HW2", result);
+            actual = 2;
+            result = ps4_video_open(&native_decoder, (int)config->width, (int)config->height,
+                                    config->codecData, config->codecDataLen, actual);
+        }
         if (!result) {
+            atomic_store(&active_depth, actual);
+            hw = (HwSample){.since = sceKernelGetProcessTime()};
+            pthread_mutex_lock(&metrics_lock);
+            snprintf(last_sample, sizeof(last_sample), "HW%u measuring...", actual);
+            pthread_mutex_unlock(&metrics_lock);
             native_sequence = 0;
             atomic_store(&hardware_active, true);
             startup_log_step("Videodec2 initialized");
@@ -582,9 +646,14 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
     native_pending[slot].reference = retain_ticket(ticket);
     if (native_pending[slot].reference) IHS_FrameTicketDecodeStage(ticket, false, frame_clock_us());
     else drop_ticket(ticket, IHS_VideoFrameResultDroppedReset);
+    Ps4DecodeTiming timing;
+    native_pending[slot].started = sceKernelGetProcessTime();
     result = ps4_video_decode(native_decoder, IHS_BufferPointer(buffer), buffer->size, native_sequence,
-                              (flags & IHS_StreamVideoFrameKeyFrame) != 0, frame);
-    if (!result) return IHS_StreamVideoSubmitOK;
+                              (flags & IHS_StreamVideoFrameKeyFrame) != 0, frame, &timing);
+    if (!result) {
+        record_hw(timing, false, 0, 0, false, false);
+        return IHS_StreamVideoSubmitOK;
+    }
     if (result < 0) goto fallback;
     /* With picture metadata, use the original tag even across reordered frames.
      * Some firmware revisions only return the surface; use stream order then. */
@@ -596,12 +665,16 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
             goto fallback;
         }
     }
+    unsigned age = (unsigned)(sceKernelGetProcessTime() - native_pending[found].started);
+    unsigned lag = (unsigned)(native_sequence - native_pending[found].sequence);
+    bool fifo = frame->pts == AV_NOPTS_VALUE;
     frame->opaque_ref = native_pending[found].reference;
     bool first = !atomic_load(&decoded_frames);
     --native_pending_count;
     memmove(&native_pending[found], &native_pending[found + 1],
             (native_pending_count - found) * sizeof(native_pending[0]));
     publish_decoded_frame();
+    record_hw(timing, true, age, lag, fifo, found != 0);
     if (first) startup_log_step("Videodec2 produced its first NV12 frame");
     return IHS_StreamVideoSubmitOK;
 
@@ -833,7 +906,7 @@ static void video_stop_tracked(IHS_Session *session, const IHS_VideoEpochInfo *e
     video_stop(session, context);
 }
 
-bool media_attach(IHS_Session *session, bool hardware)
+bool media_attach(IHS_Session *session, unsigned hardware)
 {
     static const IHS_StreamVideoCallbacks video = {
         .startTracked = video_start_tracked, .submitTracked = video_submit, .stopTracked = video_stop_tracked,

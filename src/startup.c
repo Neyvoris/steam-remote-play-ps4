@@ -55,7 +55,7 @@ void startup_log_open(void)
         log_fd = -1;
         return;
     }
-    startup_log_step("Steam Remote Play PS4 0.2.10: main entered");
+    startup_log_step("Steam Remote Play PS4 0.2.11: main entered");
 }
 
 bool startup_log_available(void)

@@ -15,12 +15,12 @@
 
 enum { MAX_HOSTS = 12 };
 enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW,
-       PROFILE_720_60_HW, PROFILE_COUNT };
+       PROFILE_720_60_HW, PROFILE_1080_HW1, PROFILE_720_HW1, PROFILE_COUNT };
 typedef struct {
     unsigned width, height, fps, bitrate;
     IHS_StreamQuality quality;
     const char *label;
-    bool hardware;
+    unsigned hardware; /* 0 = FFmpeg, 1/2 = Videodec2 pipeline depth */
 } StreamProfile;
 static const StreamProfile profiles[PROFILE_COUNT] = {
     [PROFILE_1080_30] = {VIDEO_WIDTH, VIDEO_HEIGHT, 30, 14000, IHS_StreamQualityBalanced, "1080p / 30 FPS", false},
@@ -28,11 +28,15 @@ static const StreamProfile profiles[PROFILE_COUNT] = {
     [PROFILE_1080_60] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful, "1080p / 60 FPS", false},
     [PROFILE_720_60] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced, "720p / 60 FPS", false},
     [PROFILE_1080_60_HW] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful,
-                          "1080p / 60 FPS (HW)", true},
+                          "1080p / 60 FPS (HW2)", 2},
     [PROFILE_720_30_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast,
-                         "720p / 30 FPS (HW)", true},
+                         "720p / 30 FPS (HW2)", 2},
     [PROFILE_720_60_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
-                         "720p / 60 FPS (HW)", true},
+                         "720p / 60 FPS (HW2)", 2},
+    [PROFILE_1080_HW1] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful,
+                         "1080p / 60 FPS (HW1)", 1},
+    [PROFILE_720_HW1] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
+                         "720p / 60 FPS (HW1)", 1},
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
@@ -260,7 +264,7 @@ static void configuring(IHS_Session *session, IHS_SessionConfig *config, void *c
     const StreamProfile *profile = context;
     config->enableAudio = true;
     config->enableHevc = false;
-    config->enableHardwareDecoding = profile->hardware;
+    config->enableHardwareDecoding = profile->hardware != 0;
     config->maxWidth = profile->width;
     config->maxHeight = profile->height;
     config->maxFps = profile->fps;
@@ -435,7 +439,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     MediaVideoStatus sample_start = {0}, hud_start = {0};
     uint64_t hud_started = started_at;
     unsigned previous_shown = screen_shown();
-    char hud[96] = "Measuring stream FPS...";
+    char hud[192] = "Measuring stream FPS...";
     GamepadPointer pointer = {.cursor = {0.5f, 0.5f}};
     bool controls_open = false;
     bool quick = false, latched = false;
@@ -457,8 +461,13 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
                      (unsigned)((status.submitted - hud_start.submitted) * UINT64_C(1000000) / elapsed),
                      (unsigned)((shown - previous_shown) * UINT64_C(1000000) / elapsed),
                      status.average_decode_us, status.average_render_us);
+            if (*stats && status.hardware_active) {
+                size_t len = strlen(hud);
+                hud[len++] = '\n';
+                media_hw_label(hud + len, sizeof(hud) - len);
+            }
             previous_shown = shown;
-            if (*stats && status.decoded == hud_start.decoded) redraw |= got_video;
+            if (*stats) redraw |= got_video;
             hud_start = status;
             hud_started = hud_now;
         }
