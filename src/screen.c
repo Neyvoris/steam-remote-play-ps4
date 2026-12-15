@@ -411,6 +411,25 @@ static void brand(uint32_t *f,int x,int y)
     bold(f,x+43,y,25,x+245,ink,"Remote Play");
 }
 
+static void hints(uint32_t *f,int x,int y,bool session)
+{
+    for(int i=0;i<17;i++){
+        rect(f,x+i,y+i,3,3,focus);
+        rect(f,x+16-i,y+i,3,3,focus);
+    }
+    tv_text(f,x+30,y-4,session?19:22,x+155,ink,session?"Select":"Connect");
+    x+=session?141:167;
+    if(!session){
+        box(f,x,y,20,20,3,0xffb978ed);
+        box(f,x+3,y+3,14,14,1,backdrop);
+        tv_text(f,x+31,y-4,22,x+190,ink,"Pair again");
+        x+=190;
+    }
+    box(f,x,y,20,20,10,0xff8081ff);
+    box(f,x+3,y+3,14,14,7,backdrop);
+    tv_text(f,x+31,y-4,session?19:22,x+135,ink,session?"Close":"Exit");
+}
+
 static void shell(uint32_t *f,const char *title,const char *footer)
 {
     rect(f,0,0,1280,720,backdrop);
@@ -465,7 +484,8 @@ void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned 
         tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection.");
     }else{
         shell(f,"Computers",tab?"X   Settings      O   Back":pair?"X   Pair selected PC      O   Back":
-              "X   Connect       Square   Pair again       O   Exit");
+              "");
+        if(!tab&&!pair)hints(f,56,656,false);
         unsigned first=selected/2*2;
         for(unsigned i=0;i<3;i++){
             bool add=i==2, active=!tab&&(add?pair:!pair&&i+first==selected&&count);
@@ -571,5 +591,6 @@ void screen_sheet_draw(uint32_t *f)
         tv_text(f,x+71,top+8,22,x+375,c,sheet.settings?options[i]:items[i]);
     }
     box(f,x+6,y+119+target+offset,4,22,2,focus);
-    tv_text(f,x+22,y+h-40,18,x+385,ink,sheet.settings?"X  Change (next stream)    O  Back":"X   Select          O   Close");
+    if(sheet.settings)tv_text(f,x+22,y+h-40,18,x+385,ink,"X  Change profile / toggle     O  Back");
+    else hints(f,x+23,y+h-37,true);
 }

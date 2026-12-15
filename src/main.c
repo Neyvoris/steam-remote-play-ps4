@@ -626,6 +626,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
         for (unsigned i = 0; i < count; ++i)
             snprintf(host_names[i], sizeof(host_names[i]), "%.63s", discovered_hosts[i].hostname);
         if (selected >= count) selected = 0;
+        if (!count) pair = false;
         if (phase == BROWSING && !tab && count) {
             if (pressed & ORBIS_PAD_BUTTON_RIGHT) {
                 if (pair) { pair = false; selected = 0; }
