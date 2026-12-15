@@ -22,7 +22,10 @@ int screen_present(void);
 void screen_output_size(int *width, int *height);
 void screen_menu(const char *status, const char *host, const char *detail);
 void screen_tv_menu(unsigned tab, const char hosts[][64], unsigned count, unsigned selected,
-                    const char *detail, const char *profile, const char *pin);
+                    const char *detail, const char *profile, const char *pin,
+                    unsigned row, bool pair, bool stats, bool fill);
+bool screen_sheet(bool open, bool desktop, bool settings, int row, bool stats, const char *profile, uint64_t now);
+void screen_sheet_draw(uint32_t *pixels);
 ScreenArea screen_area_default(void);
 ScreenArea screen_area_load(void);
 bool screen_area_save(ScreenArea area);

@@ -388,7 +388,7 @@ static void calibrate_screen(ScreenArea *area, bool live, uint32_t buttons)
 
 static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *info,
                         const char *name, ScreenArea *area, StreamProfile profile,
-                        bool desktop, bool *switch_mode)
+                        bool desktop, bool *switch_mode, unsigned *next_profile, bool *stats)
 {
     static const IHS_StreamSessionCallbacks callbacks = {
         .configuring = configuring, .connected = connected, .finalized = finalized
@@ -434,7 +434,10 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     char hud[96] = "Measuring stream FPS...";
     GamepadPointer pointer = {.cursor = {0.5f, 0.5f}};
     bool controls_open = false;
+    bool quick = false, latched = false;
+    int row = 0;
     uint64_t gesture_since = 0, next_controls_draw = 0;
+    screen_sheet(false, desktop, false, 0, *stats, profiles[*next_profile].label, started_at);
     uint32_t previous = gamepad_buttons();
     while (!atomic_load(&session_done)) {
         const uint64_t hud_now = sceKernelGetProcessTime();
@@ -453,7 +456,13 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             hud_start = status;
             hud_started = hud_now;
         }
-        if (!controls_open && media_present(*area, NULL, redraw, hud, pointer.visible ? pointer.cursor : NULL)) {
+        if (hud_now >= next_controls_draw) {
+            redraw |= screen_sheet(controls_open, desktop, quick, row, *stats,
+                                   profiles[*next_profile].label, hud_now);
+            next_controls_draw = hud_now + 16000;
+        }
+        if (media_present(*area, NULL, redraw, *stats && !controls_open ? hud : NULL,
+                          !controls_open && pointer.visible ? pointer.cursor : NULL)) {
             if (!got_video && !stopping) {
                 playback_started = sceKernelGetProcessTime();
                 playback_start = media_video_status();
@@ -474,27 +483,47 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
                                                   !controls_open && !local_input);
         redraw |= cursor_was_visible != pointer.visible ||
                   pointer.cursor[0] != old_x || pointer.cursor[1] != old_y;
-        if (!gesture) gesture_since = 0;
-        else if (!gesture_since) gesture_since = now;
-        else if (now - gesture_since >= UINT64_C(650000)) {
-            controls_open = true;
-            local_input = true;
+        if (!controls_open && !local_input && !gesture) {
+            gesture_since = 0;
+            latched = false;
+        }
+        if (gesture && !latched && !gesture_since) gesture_since = now;
+        bool disconnect = false;
+        if (gesture && !latched && now - gesture_since >= UINT64_C(650000)) {
+            latched = controls_open = local_input = true;
+            quick = false;
+            row = 0;
             gamepad_set_local(true);
             next_controls_draw = 0;
-        }
-        if (controls_open && !stopping) {
-            if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
-                controls_open = false;
-                redraw = true;
-            } else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
+        } else if (controls_open && !stopping) {
+            int rows = quick ? 3 : 5;
+            if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + rows - 1) % rows;
+            if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % rows;
+            bool accept = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
+            if ((pressed & ORBIS_PAD_BUTTON_CIRCLE) || (quick && accept && row == 2)) {
+                if (quick) { quick = false; row = 3; }
+                else controls_open = false;
+            } else if (quick && accept) {
+                if (!row) {
+                    unsigned choice = (*next_profile + 1) % PROFILE_COUNT;
+                    if (save_profile(choice)) *next_profile = choice;
+                    else startup_log_step("Cannot save video profile");
+                } else *stats = !*stats;
+            } else if (!quick && (pressed & ORBIS_PAD_BUTTON_TRIANGLE)) {
                 *switch_mode = true;
+            } else if (accept) {
+                switch (row) {
+                case 0: controls_open = false; break;
+                case 1: *switch_mode = true; break;
+                case 2:
+                    calibrate_screen(area, true, buttons);
+                    previous = gamepad_buttons();
+                    break;
+                case 3: quick = true; row = 0; break;
+                case 4: disconnect = true; break;
+                }
             }
-            if (controls_open && now >= next_controls_draw) {
-                screen_menu("Stream controls", name,
-                    desktop ? "CIRCLE Resume   CROSS Disconnect   TRIANGLE Switch to Big Picture" :
-                              "CIRCLE Resume   CROSS Disconnect   TRIANGLE Switch to Desktop");
-                next_controls_draw = now + 80000;
-            }
+            if (pressed) { next_controls_draw = 0; redraw = true; }
         }
         if (!stopping && got_video && !controls_open && (buttons & GAMEPAD_SCREEN) == GAMEPAD_SCREEN &&
             (pressed & GAMEPAD_SCREEN)) {
@@ -507,7 +536,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             continue;
         }
         const bool wants_close = *switch_mode ||
-                                 (controls_open && (pressed & ORBIS_PAD_BUTTON_CROSS)) ||
+                                 disconnect ||
                                  (buttons & GAMEPAD_EXIT) == GAMEPAD_EXIT ||
                                  (!got_video && (pressed & ORBIS_PAD_BUTTON_CIRCLE));
         if (!stopping && (wants_close || (!got_video && now - started_at > 20000000))) {
@@ -575,7 +604,9 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
     MenuPhase phase = BROWSING;
     ScreenArea area = screen_area_load();
     unsigned video_profile = load_profile();
-    unsigned selected = 0, tab = 0;
+    unsigned selected = 0, tab = 0, row = 0;
+    bool pair = false, stats = false;
+    uint64_t animate_until = 0;
     bool desktop = false;
     char host_names[MAX_HOSTS][64];
     uint32_t previous = gamepad_buttons();
@@ -594,9 +625,18 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
         unsigned count = host_count;
         for (unsigned i = 0; i < count; ++i)
             snprintf(host_names[i], sizeof(host_names[i]), "%.63s", discovered_hosts[i].hostname);
-        if (phase == BROWSING && count) {
-            if (pressed & ORBIS_PAD_BUTTON_DOWN) selected = (selected + 1) % count;
-            if (pressed & ORBIS_PAD_BUTTON_UP) selected = (selected + count - 1) % count;
+        if (selected >= count) selected = 0;
+        if (phase == BROWSING && !tab && count) {
+            if (pressed & ORBIS_PAD_BUTTON_RIGHT) {
+                if (pair) { pair = false; selected = 0; }
+                else if (selected + 1 < count) ++selected;
+                else pair = true;
+            }
+            if (pressed & ORBIS_PAD_BUTTON_LEFT) {
+                if (pair) pair = false;
+                else if (selected) --selected;
+                else { selected = count - 1; pair = true; }
+            }
             host = discovered_hosts[selected];
         }
         Event received = event_host == target.clientId ? event : EVENT_NONE;
@@ -611,47 +651,66 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
         pthread_mutex_unlock(&shared_lock);
 
         if (phase == BROWSING) {
-            if (pressed & ORBIS_PAD_BUTTON_LEFT) tab = (tab + 2) % 3;
-            if (pressed & ORBIS_PAD_BUTTON_RIGHT) tab = (tab + 1) % 3;
-            if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) tab = 1;
+            if (pressed) {
+                next_draw = 0;
+                animate_until = now + 180000;
+            }
+            bool accept = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
             if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
-                if (!tab) return;
-                tab = 0;
+                if (tab) --tab;
+                else if (pair) pair = false;
+                else return;
                 continue;
             }
-            if (tab == 2 && (pressed & ORBIS_PAD_BUTTON_SQUARE)) {
+            if (tab == 2) {
+                if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + 4) % 5;
+                if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % 5;
+                if (accept && row == 2) stats = !stats;
+            } else if (tab == 1 && accept) {
+                tab = 2;
+                row = 0;
+                status[0] = 0;
+                continue;
+            } else if (pressed & ORBIS_PAD_BUTTON_DOWN) {
+                tab = 1;
+            } else if (pressed & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_TRIANGLE)) {
+                tab = 0;
+            }
+            if (tab == 2 && ((accept && row == 4) || (pressed & ORBIS_PAD_BUTTON_SQUARE))) {
                 screen_menu("Downloading update", "", "Downloading and checking the package...");
                 (void)updates_download(status, sizeof(status));
                 next_draw = 0;
                 continue;
             }
-            if (pressed & ORBIS_PAD_BUTTON_L1) {
+            if ((tab == 2 && accept && row == 3) || (pressed & ORBIS_PAD_BUTTON_L1)) {
                 screen_menu("Checking updates", "", "Contacting GitHub.");
                 updates_check(status, sizeof(status));
                 next_draw = 0;
                 continue;
             }
-            if (pressed & ORBIS_PAD_BUTTON_R1) {
-                video_profile = (video_profile + 1) % PROFILE_COUNT;
+            if ((pressed & ORBIS_PAD_BUTTON_R1) || (tab == 2 && !row &&
+                (accept || (pressed & (ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT))))) {
+                unsigned step = (pressed & ORBIS_PAD_BUTTON_LEFT) ? PROFILE_COUNT - 1 : 1;
+                video_profile = (video_profile + step) % PROFILE_COUNT;
                 if (!save_profile(video_profile))
                     snprintf(status, sizeof(status), "Video mode could not be saved.");
                 else status[0] = 0;
                 next_draw = 0;
             }
-            if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {
+            if ((tab == 2 && accept && row == 1) || (pressed & ORBIS_PAD_BUTTON_OPTIONS)) {
                 calibrate_screen(&area, false, buttons);
                 previous = gamepad_buttons();
                 next_draw = 0;
                 continue;
             }
             if (pressed & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN)) status[0] = 0;
-            if (tab != 2 && count && (pressed & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_SQUARE))) {
+            if (!tab && count && (pressed & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_SQUARE))) {
                 target = host;
                 if (paired_host != target.clientId || paired.device_id != config->deviceId) {
                     paired = (Pairing){0};
                     if (load_pairing(target.clientId, config->deviceId, &paired)) paired_host = target.clientId;
                 }
-                if ((pressed & ORBIS_PAD_BUTTON_SQUARE) || paired.device_id != config->deviceId) {
+                if (pair || (pressed & ORBIS_PAD_BUTTON_SQUARE) || paired.device_id != config->deviceId) {
                     if (request_pairing(client, config, &target, pin)) {
                         startup_log_step("Steam pairing requested");
                         phase = PAIRING;
@@ -677,7 +736,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             session_config.secretKey = paired.secret;
             bool switch_mode = false;
             const char *stream_status = play(&session_config, &info, target.hostname, &area,
-                                             profiles[video_profile], desktop, &switch_mode);
+                                             profiles[video_profile], desktop, &switch_mode, &video_profile, &stats);
             memset(&info, 0, sizeof(info));
             snprintf(status, sizeof(status), "%s", stream_status);
             phase = BROWSING;
@@ -747,9 +806,10 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 screen_menu("Connecting", target.hostname, "Waiting for the Steam host.");
             } else {
                 screen_tv_menu(tab, host_names, count, selected, status,
-                               profiles[video_profile].label, phase == PAIRING ? pin : NULL);
+                               profiles[video_profile].label, phase == PAIRING ? pin : NULL,
+                               row, pair, stats, area.fill);
             }
-            next_draw = now + 80000;
+            next_draw = now + (now < animate_until ? 16000 : 80000);
         }
         sceKernelUsleep(5000);
     }

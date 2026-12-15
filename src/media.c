@@ -555,6 +555,7 @@ bool media_present(ScreenArea area, const ScreenCalibration *calibration, bool r
     ++render_attempts;
     if (calibration) screen_calibration_overlay(render_buffer, calibration);
     if (diagnostics) screen_diagnostics_overlay(render_buffer, diagnostics);
+    if (!calibration) screen_sheet_draw(render_buffer);
     int width, height;
     screen_output_size(&width, &height);
     copy_to_display(pixels, (size_t)width * height);

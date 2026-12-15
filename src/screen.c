@@ -2,6 +2,7 @@
 #include "screen.h"
 #include "startup.h"
 #include <stddef.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include "font8x8.h"
@@ -279,7 +280,7 @@ void screen_calibration_overlay(uint32_t *fb, const ScreenCalibration *calibrati
 {
     const ScreenArea area = calibration->area;
     const int width = area.right - area.left, height = area.bottom - area.top;
-    const uint32_t border = 0xfff7efdf, accent = 0xfff5b763;
+    const uint32_t border = 0xfff7efdf, accent = 0xffb7e697;
     rect(fb, area.left, area.top, width, 4, border);
     rect(fb, area.left, area.bottom - 4, width, 4, border);
     rect(fb, area.left, area.top, 4, height, border);
@@ -291,7 +292,7 @@ void screen_calibration_overlay(uint32_t *fb, const ScreenCalibration *calibrati
         rect(fb, area.left, area.top, 38, 8, accent);
         rect(fb, area.left, area.top, 8, 38, accent);
     }
-    rect(fb, 196, 231, 888, 258, 0xff241911);
+    rect(fb, 196, 231, 888, 258, 0xff100d0c);
     rect(fb, 196, 231, 888, 4, accent);
     text(fb, 224, 257, 4, border, "Screen settings");
     char detail[56];
@@ -312,15 +313,15 @@ bool screen_calibration_preview(const ScreenCalibration *calibration)
     uint32_t *fb = screen_pixels();
     if (!fb) return false;
     const ScreenArea area = calibration->area;
-    rect(fb, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0xff241911);
-    rect(fb, area.left, area.top, area.right - area.left, area.bottom - area.top, 0xff493020);
+    rect(fb, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0xff100d0c);
+    rect(fb, area.left, area.top, area.right - area.left, area.bottom - area.top, 0xff292524);
     screen_calibration_overlay(fb, calibration);
     return screen_present() >= 0;
 }
 
 /* VideoOut stores red in the low byte. Coordinates use the 720p UI canvas. */
-static const uint32_t ink = 0xfffff6ec, muted = 0xffcdb49b;
-static const uint32_t focus = 0xfff7cb68, panel = 0xff39291a, backdrop = 0xff23180e;
+static const uint32_t ink = 0xffffffff, muted = 0xffc9c5c4;
+static const uint32_t focus = 0xffb7e697, panel = 0xff292524, backdrop = 0xff100d0c;
 
 static uint32_t blend_text(uint32_t background, uint32_t foreground, unsigned alpha)
 {
@@ -360,113 +361,215 @@ static void tv_text(uint32_t *fb, int x, int y, int size, int limit, uint32_t co
     }
 }
 
-static void tv_shell(uint32_t *fb, unsigned tab, const char *footer)
+static void box(uint32_t *f,int x,int y,int w,int h,int r,uint32_t c)
 {
-    rect(fb, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, backdrop);
-    tv_text(fb, 54, 25, 26, 400, ink, "Steam Remote Play");
-    const int x[] = {454, 580, 753};
-    const char *names[] = {"Home", "Computers", "Settings"};
-    for (unsigned i = 0; i < 3; ++i) {
-        tv_text(fb, x[i], 29, 22, x[i] + 145, i == tab ? ink : muted, names[i]);
-        if (i == tab) rect(fb, x[i], 64, i == 1 ? 110 : 75, 3, focus);
-    }
-    tv_text(fb, 1115, 29, 20, 1226, muted, "PS4 0.2.8");
-    rect(fb, 54, 77, 1172, 1, 0xff65513f);
-    rect(fb, 54, 651, 1172, 1, 0xff65513f);
-    tv_text(fb, 54, 668, 19, 1226, muted, footer);
-}
-
-static void tv_button(uint32_t *fb, int x, int y, int w, const char *label, bool active)
-{
-    rect(fb, x, y, w, 60, active ? focus : panel);
-    tv_text(fb, x + 20, y + 13, 27, x + w - 16, active ? backdrop : ink, label);
-}
-
-static void pc_art(uint32_t *fb)
-{
-    rect(fb, 780, 170, 362, 230, 0xff68482c);
-    rect(fb, 787, 177, 348, 216, 0xff3e2b1b);
-    rect(fb, 806, 196, 310, 170, 0xff56391f);
-    rect(fb, 935, 400, 52, 54, 0xff68482c);
-    rect(fb, 885, 452, 152, 10, 0xff68482c);
-    rect(fb, 853, 313, 208, 83, 0xff9c6b3f);
-    rect(fb, 860, 320, 194, 69, panel);
-    rect(fb, 894, 338, 10, 34, focus);
-    rect(fb, 882, 350, 34, 10, focus);
-    rect(fb, 1001, 343, 10, 10, focus);
-    rect(fb, 1018, 357, 10, 10, focus);
-}
-
-static void computer_rows(uint32_t *fb, const char hosts[][64], unsigned count,
-                          unsigned selected, bool dim)
-{
-    tv_text(fb, 54, 108, 48, 1200, dim ? muted : ink, "Computers");
-    if (!count) {
-        tv_text(fb, 56, 200, 27, 1200, muted, "Looking for Steam PCs on your network...");
-        return;
-    }
-    const unsigned first = selected >= 4 ? selected - 3 : 0;
-    for (unsigned i = first; i < count && i < first + 4; ++i) {
-        const int y = 190 + (int)(i - first) * 99;
-        const bool active = i == selected && !dim;
-        rect(fb, 54, y, 1172, 82, active ? focus : panel);
-        if (active) rect(fb, 57, y + 3, 1166, 76, panel);
-        tv_text(fb, 81, y + 10, 29, 1160, dim ? muted : ink, hosts[i]);
-        tv_text(fb, 81, y + 48, 18, 1160, active ? focus : muted, "Available on your network");
+    rect(f,x,y+r,w,h-2*r,c);
+    int d=r;
+    for(int i=0;i<r;i++){
+        while(d>0 && (r-d+1)*(r-d+1)+(r-i-1)*(r-i-1)<=r*r) --d;
+        rect(f,x+d,y+i,w-2*d,1,c);
+        rect(f,x+d,y+h-i-1,w-2*d,1,c);
     }
 }
 
-void screen_tv_menu(unsigned tab, const char hosts[][64], unsigned count, unsigned selected,
-                    const char *detail, const char *profile, const char *pin)
+static void bold(uint32_t *f,int x,int y,int size,int limit,uint32_t c,const char *s)
 {
-    uint32_t *fb = screen_pixels();
-    if (!fb) return;
-    const char *host = count && selected < count ? hosts[selected] : "";
-    if (pin) {
-        tv_shell(fb, 1, "Circle  Cancel pairing");
-        computer_rows(fb, hosts, count, selected, true);
-        rect(fb, 302, 185, 676, 380, focus);
-        rect(fb, 305, 188, 670, 374, panel);
-        tv_text(fb, 374, 224, 42, 927, ink, "Pair with Steam");
-        tv_text(fb, 374, 299, 102, 927, ink, pin);
-        tv_text(fb, 374, 434, 26, 927, muted, "Enter this PIN on your PC.");
-        tv_text(fb, 374, 485, 20, 927, muted, "Steam > Settings > Remote Play > Pair Steam Link");
-    } else if (tab == 1) {
-        tv_shell(fb, tab, "Left / Right  Change tab     Up / Down  Select     Cross  Connect     Square  Pair again     Circle  Back");
-        computer_rows(fb, hosts, count, selected, false);
-        tv_text(fb, 54, 604, 19, 1226, muted, detail);
-    } else if (tab == 2) {
-        tv_shell(fb, tab, "Left / Right  Change tab     Circle  Back");
-        tv_text(fb, 54, 108, 48, 1226, ink, "Settings");
-        tv_button(fb, 54, 200, 620, "R1   Video profile", false);
-        tv_text(fb, 710, 213, 26, 1226, focus, profile);
-        tv_button(fb, 54, 280, 620, "Options   Screen calibration", false);
-        tv_button(fb, 54, 360, 620, "L1   Check GitHub releases", false);
-        tv_button(fb, 54, 440, 620, "Square   Download update", false);
-        tv_text(fb, 54, 535, 22, 1226, muted, detail);
-    } else {
-        tv_shell(fb, tab, "Left / Right  Change tab     Square  Pair again     Circle  Exit");
-        pc_art(fb);
-        tv_text(fb, 54, 127, 59, 752, ink, "Play from");
-        tv_text(fb, 54, 195, 59, 752, ink, "your PC");
-        tv_text(fb, 56, 286, 28, 752, ink, *host ? host : "Looking for Steam PCs...");
-        if (*host) tv_text(fb, 56, 327, 20, 752, focus, "Available on your network");
-        tv_button(fb, 54, 381, 470, "Cross   Start streaming", *host != 0);
-        tv_button(fb, 54, 454, 470, "Triangle   Computers", false);
-        tv_text(fb, 56, 554, 20, 1226, muted, detail);
+    tv_text(f,x,y,size,limit,c,s);
+    tv_text(f,x+1,y,size,limit,c,s);
+}
+
+static void monitor(uint32_t *f,int x,int y,int u,uint32_t c,uint32_t bg)
+{
+    box(f,x,y,16*u,11*u,2*u,c);
+    box(f,x+u,y+u,14*u,9*u,u,bg);
+    rect(f,x+7*u,y+11*u,2*u,2*u,c);
+    box(f,x+3*u,y+13*u,10*u,u,u/2,c);
+}
+
+static void gear(uint32_t *f,int x,int y,uint32_t c,uint32_t bg)
+{
+    for(int j=-16;j<=16;j++)for(int i=-16;i<=16;i++){
+        int a=i<0?-i:i,b=j<0?-j:j;
+        int d=a*a+b*b;
+        if((d>=100 && d<=169)||(d>=36 && d<=64)||
+           (d>=144 && d<=256 && (a<3||b<3||(a-b<4&&b-a<4))))
+            rect(f,x+i,y+j,1,1,c);
+    }
+    (void)bg;
+}
+
+static void brand(uint32_t *f,int x,int y)
+{
+    box(f,x,y,32,32,16,ink);
+    box(f,x+15,y+4,14,14,7,backdrop);
+    box(f,x+18,y+7,8,8,4,ink);
+    for(int i=0;i<10;i++){
+        rect(f,x+9+i,y+19-i,7,5,backdrop);
+        rect(f,x+i,y+15+i/2,2,5,backdrop);
+    }
+    box(f,x+7,y+17,10,10,5,backdrop);
+    bold(f,x+43,y,25,x+245,ink,"Remote Play");
+}
+
+static void shell(uint32_t *f,const char *title,const char *footer)
+{
+    rect(f,0,0,1280,720,backdrop);
+    brand(f,56,36);
+    time_t now=time(NULL);
+    struct tm *tm=now==(time_t)-1?NULL:localtime(&now);
+    char clock_label[8]="--:--";
+    if(tm) snprintf(clock_label,sizeof(clock_label),"%02d:%02d",tm->tm_hour,tm->tm_min);
+    bold(f,1118,30,34,1236,ink,clock_label);
+    bold(f,54,108,46,1226,ink,title);
+    tv_text(f,55,652,22,1080,ink,footer);
+    tv_text(f,1098,654,19,1240,muted,"PS4   0.2.9");
+}
+
+// Integer ease-out. Time is monotonic microseconds, independent of stream FPS.
+static int ease(uint64_t elapsed,int duration)
+{
+    if(elapsed>=(uint64_t)duration)return 1000;
+    int left=1000-(int)(elapsed*1000/duration);
+    return 1000-left*left/1000;
+}
+
+void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned selected,
+                    const char *detail,const char *profile,const char *pin,
+                    unsigned row,bool pair,bool stats,bool fill)
+{
+    uint32_t *f=screen_pixels();
+    if(!f)return;
+    static int last=-1;
+    static uint64_t changed;
+    int key=(int)(tab*100+selected*2+pair+row*1000);
+    uint64_t now=sceKernelGetProcessTime();
+    if(key!=last){last=key;changed=now;}
+    int lift=6*ease(now-changed,145000)/1000;
+    if(pin){
+        shell(f,"Pair with Steam","O   Cancel pairing");
+        box(f,54,200,1172,310,18,panel);
+        bold(f,94,232,92,740,focus,pin);
+        tv_text(f,94,376,27,1200,ink,"Enter this PIN on your PC.");
+        tv_text(f,94,424,23,1200,muted,"Steam > Settings > Remote Play > Pair Steam Link");
+    }else if(tab==2){
+        shell(f,"Settings","Left / Right   Change profile       X   Select       O   Back");
+        const char *names[]={"Stream quality","Screen size","Performance overlay","Check for updates","Download update"};
+        const char *values[]={profile,fill?"Fill   >":"Fit   >",stats?"On":"Off",">",">"};
+        for(unsigned i=0;i<5;i++){
+            int y=185+i*77, pad=i==row?lift:0;
+            uint32_t c=i==row?backdrop:ink;
+            box(f,60-pad,y,1160+pad*2,66,12,i==row?focus:panel);
+            tv_text(f,85,y+16,26,720,c,names[i]);
+            tv_text(f,860,y+16,25,1200,c,values[i]);
+        }
+        tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection.");
+    }else{
+        shell(f,"Computers",tab?"X   Settings      O   Back":pair?"X   Pair selected PC      O   Back":
+              "X   Connect       Square   Pair again       O   Exit");
+        unsigned first=selected/2*2;
+        for(unsigned i=0;i<3;i++){
+            bool add=i==2, active=!tab&&(add?pair:!pair&&i+first==selected&&count);
+            if(!add&&i+first>=count)continue;
+            int x=56+394*i,y=193-(active?lift:0);
+            uint32_t bg=active?focus:panel,c=active?backdrop:ink;
+            if(active)box(f,x-4,y-4,386,228,16,ink);
+            box(f,x,y,378,220,12,bg);
+            if(add){
+                box(f,x+28,y+58,62,6,3,c);
+                box(f,x+56,y+30,6,62,3,c);
+            }else monitor(f,x+28,y+29,5,c,bg);
+            bold(f,x+25,y+130,27,x+360,c,add?"Pair a computer":hosts[i+first]);
+            tv_text(f,x+25,y+167,22,x+357,active?backdrop:muted,
+                    add?(pair&&count?hosts[selected]:""):active?"Ready to play":"Online");
+        }
+        if(!count)tv_text(f,56,260,28,819,muted,"Looking for Steam PCs on your network...");
+        if(count>2){
+            char pages[32];
+            snprintf(pages,sizeof(pages),"%u / %u",selected+1,count);
+            tv_text(f,1090,118,22,1226,muted,pages);
+        }
+        tv_text(f,56,444,20,1224,muted,detail);
+        box(f,54,516,1172,86,13,tab?focus:panel);
+        gear(f,107,559,tab?backdrop:ink,tab?focus:panel);
+        bold(f,154,540,28,800,tab?backdrop:ink,"Settings");
+        tv_text(f,1178,537,32,1224,tab?backdrop:ink,">");
     }
     (void)screen_present();
 }
 
-void screen_menu(const char *status, const char *host, const char *detail)
+void screen_menu(const char *status,const char *host,const char *detail)
 {
-    uint32_t *fb = screen_pixels();
-    if (!fb) return;
-    const bool cancel = strcmp(status, "Connecting") == 0 ||
-                        strcmp(status, "Opening Big Picture") == 0;
-    tv_shell(fb, 0, cancel ? "Circle  Cancel" : "");
-    tv_text(fb, 54, 141, 45, 1226, ink, status);
-    if (*host) tv_text(fb, 54, 224, 28, 1226, focus, host);
-    tv_text(fb, 54, 314, 23, 1226, muted, detail);
+    uint32_t *f=screen_pixels();
+    if(!f)return;
+    shell(f,status,strncmp(status,"Opening ",8)==0||!strcmp(status,"Connecting")?"O   Cancel":"");
+    tv_text(f,56,220,30,1226,focus,host);
+    tv_text(f,56,295,21,1226,muted,detail);
     (void)screen_present();
+}
+// Only the presentation thread reads or writes this state.
+static struct {
+    bool open, desktop, settings, stats;
+    int row, from, progress;
+    uint64_t toggle, move;
+    const char *profile;
+} sheet;
+
+bool screen_sheet(bool open,bool desktop,bool settings,int row,bool stats,const char *profile,uint64_t now)
+{
+    bool dirty=sheet.open!=open||sheet.row!=row||sheet.settings!=settings||
+               sheet.stats!=stats||sheet.profile!=profile;
+    if(sheet.open!=open){
+        sheet.toggle=now;
+        if(open)sheet.from=row*53;
+    }else if(sheet.row!=row){
+        sheet.from=sheet.row*53;
+        sheet.move=now;
+    }
+    sheet.open=open;
+    sheet.desktop=desktop;
+    sheet.row=row;
+    sheet.settings=settings;
+    sheet.stats=stats;
+    sheet.profile=profile;
+    int progress=ease(now-sheet.toggle,165000);
+    if(!open)progress=1000-progress;
+    dirty|=progress!=sheet.progress;
+    sheet.progress=progress;
+    return dirty||(open&&now-sheet.move<120000);
+}
+
+void screen_sheet_draw(uint32_t *f)
+{
+    if(!sheet.progress)return;
+    const char *items[]={"Resume",sheet.desktop?"Switch to Big Picture":"Switch to desktop",
+                         "Screen size","Stream settings","Disconnect"};
+    const char *options[]={sheet.profile,sheet.stats?"Performance overlay: On":"Performance overlay: Off","Back"};
+    int n=sheet.settings?3:5;
+    int x=42-38*(1000-sheet.progress)/1000,y=143;
+    int h=156+n*53;
+    box(f,x,y,398,h,19,0xff484543);
+    box(f,x+1,y+1,396,h-2,18,backdrop);
+    brand(f,x+21,y+17);
+    bold(f,x+21,y+59,29,x+382,ink,sheet.settings?"Stream settings":"Session menu");
+    int step=ease(sceKernelGetProcessTime()-sheet.move,120000);
+    int target=sheet.row*53;
+    int offset=(sheet.from-target)*(1000-step)/1000;
+    for(int i=0;i<n;i++){
+        bool active=i==sheet.row;
+        int top=y+107+i*53;
+        uint32_t bg=active?focus:panel,c=active?backdrop:ink;
+        if(active)box(f,x+16,top-2,366,49,10,ink);
+        box(f,x+18,top,362,45,9,bg);
+        if(!sheet.settings&&i==1)monitor(f,x+35,top+15,1,c,bg);
+        else if(!sheet.settings&&i==3)gear(f,x+43,top+22,c,bg);
+        else if(!sheet.settings&&i==0){
+            for(int j=0;j<12;j++)rect(f,x+38+j,top+11+j,1,24-j*2,c);
+        }else if(!sheet.settings&&i==2){
+            rect(f,x+33,top+14,21,17,c);
+            rect(f,x+35,top+16,17,13,bg);
+        }else tv_text(f,x+34,top+7,22,x+60,c,(!sheet.settings||i==2)?"<":">");
+        tv_text(f,x+71,top+8,22,x+375,c,sheet.settings?options[i]:items[i]);
+    }
+    box(f,x+6,y+119+target+offset,4,22,2,focus);
+    tv_text(f,x+22,y+h-40,18,x+385,ink,sheet.settings?"X  Change (next stream)    O  Back":"X   Select          O   Close");
 }

@@ -1,6 +1,8 @@
 name: Build PS4 package
 on:
   workflow_dispatch:
+  push:
+    branches: [test/mint-remote-play]
 permissions:
   contents: read
 jobs:

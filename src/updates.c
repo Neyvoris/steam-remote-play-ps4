@@ -68,7 +68,7 @@ static bool read_release_tag(const char *headers, size_t size, unsigned version[
 
 typedef struct { int net, ssl, http, tmpl, conn, req; } UpdateHttp;
 static unsigned available[3];
-static const unsigned installed[] = {0, 2, 8};
+static const unsigned installed[] = {0, 2, 9};
 static const char download_base[] =
     "https://github.com/Neyvoris/steam-remote-play-ps4/releases/download/";
 static const char pkg_dir[] = "/data/pkg";

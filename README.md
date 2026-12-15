@@ -8,6 +8,12 @@ An experimental, unofficial Steam Remote Play client for PlayStation 4 running G
 
 An earlier build was tested by a user on a physical PS4 running system software **13.02** with GoldHEN. Check the release notes for the verification status of each new build.
 
+## 0.2.9 test interface
+
+Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the six supported profiles. The performance overlay starts off and its toggle lasts until app exit.
+
+During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
+
 ## Quick start
 
 1. On your PC, enable **Steam > Settings > Remote Play** and leave Steam running. Connect the PC and PS4 to the same local network.
