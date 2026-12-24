@@ -330,7 +330,9 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     if (error < 0) goto failed;
     error = allocate_memory(&state->shared, memory.shared_size, ORBIS_KERNEL_WB_ONION);
     if (error < 0) goto failed;
-    error = allocate_memory(&state->surfaces, state->surface_stride * SURFACE_SLOTS, ORBIS_KERNEL_WC_GARLIC);
+    /* The CPU reads every decoded frame back, so keep the surfaces in cached,
+     * GPU-coherent memory. CPU reads from write-combined Garlic are uncached. */
+    error = allocate_memory(&state->surfaces, state->surface_stride * SURFACE_SLOTS, ORBIS_KERNEL_WB_ONION);
     if (error < 0) goto failed;
     error = allocate_memory(&state->inputs, state->input_stride * ACCESS_UNIT_SLOTS, ORBIS_KERNEL_WB_ONION);
     if (error < 0) goto failed;
@@ -391,8 +393,8 @@ static int make_access_unit(const Ps4VideoDecoder *state, uint8_t *dest, const u
     return (int)(length + size);
 }
 
-/* The native NV12 surfaces reside in write-combining GPU memory. Move each
- * row to a reusable CPU-cached frame before handing it to the presenter. */
+/* The decoder reuses its native NV12 surfaces. Copy each frame out before
+ * handing it to the presenter. */
 __attribute__((target("sse4.1")))
 static void copy_gpu_plane(uint8_t *dest, int stride, const uint8_t *src, int pitch, int width, int rows)
 {

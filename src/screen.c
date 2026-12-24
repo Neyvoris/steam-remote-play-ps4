@@ -530,7 +530,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
     tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.11");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.12");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.
