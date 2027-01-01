@@ -749,16 +749,16 @@ void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned 
     }else if(tab==2){
         shell(f,"Settings");
         HINTS(f,56,656,22,{0,"Left / Right   Change mode"},{ICON_CROSS,"Select"},{ICON_CIRCLE,"Back"});
-        const char *names[]={"Stream quality","Screen size","Performance overlay","Check for updates","Download update"};
-        const char *values[]={profile,fill?"Fill   >":"Fit   >",stats?"On":"Off",">",">"};
-        for(unsigned i=0;i<5;i++){
+        const char *names[]={"Stream quality","Screen size","Performance overlay"};
+        const char *values[]={profile,fill?"Fill   >":"Fit   >",stats?"On":"Off"};
+        for(unsigned i=0;i<3;i++){
             int y=185+i*77, pad=i==row?lift:0;
             uint32_t c=i==row?backdrop:ink;
             box(f,60-pad,y,1160+pad*2,66,12,i==row?focus:panel,backdrop);
             tv_text(f,85,y+16,26,720,c,names[i]);
             tv_text(f,860,y+16,25,1200,c,values[i]);
         }
-        tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection. Logs for FTP: /data/steam-remote-ps4-logs");
+        tv_text(f,55,430,21,1226,muted,*detail?detail:"Video profiles apply on the next connection. Logs for FTP: /data/steam-remote-ps4-logs");
     }else{
         shell(f,"Computers");
         if(tab)HINTS(f,56,656,22,{ICON_CROSS,"Settings"},{ICON_CIRCLE,"Back"});

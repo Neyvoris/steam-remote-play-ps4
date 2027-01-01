@@ -4,7 +4,6 @@
 #include "platform.h"
 #include "screen.h"
 #include "startup.h"
-#include "updates.h"
 #include <orbis/Net.h>
 #include <orbis/libkernel.h>
 #include <inttypes.h>
@@ -756,8 +755,8 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 continue;
             }
             if (tab == 2) {
-                if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + 4) % 5;
-                if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % 5;
+                if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + 2) % 3;
+                if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % 3;
                 if (accept && row == 2) {
                     stats = !stats;
                 }
@@ -770,18 +769,6 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
                 tab = 1;
             } else if (pressed & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_TRIANGLE)) {
                 tab = 0;
-            }
-            if (tab == 2 && ((accept && row == 4) || (pressed & ORBIS_PAD_BUTTON_SQUARE))) {
-                screen_menu("Downloading update", "", "Downloading and checking the package...");
-                (void)updates_download(status, sizeof(status));
-                next_draw = 0;
-                continue;
-            }
-            if ((tab == 2 && accept && row == 3) || (pressed & ORBIS_PAD_BUTTON_L1)) {
-                screen_menu("Checking updates", "", "Contacting GitHub.");
-                updates_check(status, sizeof(status));
-                next_draw = 0;
-                continue;
             }
             if ((pressed & ORBIS_PAD_BUTTON_R1) || (tab == 2 && !row &&
                 (accept || (pressed & (ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT))))) {
