@@ -15,12 +15,12 @@
 
 enum { MAX_HOSTS = 12 };
 enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW,
-       PROFILE_720_60_HW, PROFILE_1080_HW1, PROFILE_720_HW1, PROFILE_COUNT };
+       PROFILE_720_60_HW, PROFILE_COUNT };
 typedef struct {
     unsigned width, height, fps, bitrate;
     IHS_StreamQuality quality;
     const char *label;
-    unsigned hardware; /* 0 = FFmpeg, 1/2 = Videodec2 pipeline depth */
+    unsigned hardware; /* 0 = FFmpeg, otherwise Videodec2 pipeline depth */
 } StreamProfile;
 static const StreamProfile profiles[PROFILE_COUNT] = {
     [PROFILE_1080_30] = {VIDEO_WIDTH, VIDEO_HEIGHT, 30, 14000, IHS_StreamQualityBalanced, "1080p / 30 FPS", false},
@@ -28,15 +28,11 @@ static const StreamProfile profiles[PROFILE_COUNT] = {
     [PROFILE_1080_60] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful, "1080p / 60 FPS", false},
     [PROFILE_720_60] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced, "720p / 60 FPS", false},
     [PROFILE_1080_60_HW] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful,
-                          "1080p / 60 FPS (HW2)", 2},
+                          "1080p / 60 FPS (HW)", 1},
     [PROFILE_720_30_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast,
-                         "720p / 30 FPS (HW2)", 2},
+                         "720p / 30 FPS (HW)", 1},
     [PROFILE_720_60_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
-                         "720p / 60 FPS (HW2)", 2},
-    [PROFILE_1080_HW1] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful,
-                         "1080p / 60 FPS (HW1)", 1},
-    [PROFILE_720_HW1] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
-                         "720p / 60 FPS (HW1)", 1},
+                         "720p / 60 FPS (HW)", 1},
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
@@ -196,6 +192,9 @@ static unsigned load_profile(void)
     if (!file) return PROFILE_720_30_HW;
     int value = fgetc(file), end = fgetc(file);
     fclose(file);
+    /* 0.2.11 and 0.2.12 had separate HW1 entries. Every HW profile now uses that mode. */
+    if (value == '7') value = '0' + PROFILE_1080_60_HW;
+    if (value == '8') value = '0' + PROFILE_720_60_HW;
     if ((end != '\n' && end != EOF) || value < '0' || value >= '0' + PROFILE_COUNT) return PROFILE_720_30_HW;
     return (unsigned)(value - '0');
 }
@@ -415,7 +414,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     };
     IHS_SessionSetClientCapabilities(session, &capabilities);
     media_reset_video_status();
-    if (!media_attach(session, profile.hardware)) {
+    if (!media_attach(session, profile.hardware, profile.fps)) {
         IHS_SessionDestroy(session);
         return "Could not allocate video frames.";
     }
@@ -597,14 +596,14 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
         log_stream_rates(&playback_start, &playback_end, playback_stopped - playback_started);
     IHS_SessionDestroy(session);
     media_discard();
-    if (got_video && video.hardware_fallback) return "Stream closed. Used FFmpeg. See startup.log.";
+    if (got_video && video.hardware_fallback) return "Stream closed. Used FFmpeg. See the newest log.";
     if (got_video && video.hardware_active) return "Stream closed. Used Videodec2.";
     if (got_video || cancelled) return "Stream closed. CROSS to reconnect.";
-    if (video.decoded) return "Frames decoded, but display failed. See startup.log.";
-    if (video.decoder_error || video.received) return "Video decoding failed. See startup.log.";
-    if (host_stopped) return "Steam stopped before sending frames. See startup.log.";
-    if (!atomic_load(&session_connected)) return "Steam video connection did not finish. See startup.log.";
-    return "Connected, but no video frames arrived. See startup.log.";
+    if (video.decoded) return "Frames decoded, but display failed. See the newest log.";
+    if (video.decoder_error || video.received) return "Video decoding failed. See the newest log.";
+    if (host_stopped) return "Steam stopped before sending frames. See the newest log.";
+    if (!atomic_load(&session_connected)) return "Steam video connection did not finish. See the newest log.";
+    return "Connected, but no video frames arrived. See the newest log.";
 }
 
 static void wait_with_error(const char *status, const char *detail)
@@ -871,7 +870,7 @@ int main(void)
         result = ps4_random_init();
         startup_log_result("random init", result);
         if (result < 0) {
-            wait_with_error("Random service unavailable", "See startup.log for the last startup stage.");
+            wait_with_error("Random service unavailable", "See the newest log for the last startup stage.");
             goto cleanup;
         }
         startup_log_step("load identity");
@@ -885,7 +884,7 @@ int main(void)
         result = ps4_threading_check();
         startup_log_result("threading check", result);
         if (result < 0) {
-            wait_with_error("Threading unavailable", "See startup.log for the last startup stage.");
+            wait_with_error("Threading unavailable", "See the newest log for the last startup stage.");
             goto cleanup;
         }
         const IHS_ClientConfig config = { identity.device_id, identity.secret, "Steam Remote Play on PS4" };

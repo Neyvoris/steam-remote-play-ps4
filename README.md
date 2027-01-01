@@ -8,15 +8,17 @@ An experimental, unofficial Steam Remote Play client for PlayStation 4 running G
 
 An earlier build was tested by a user on a physical PS4 running system software **13.02** with GoldHEN. Check the release notes for the verification status of each new build.
 
-## 0.2.12 test interface
+## 0.2.13 test interface
 
-Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the nine supported profiles. Diagnostics always start off. Open the two-finger menu and choose Stream settings > Performance overlay to toggle the FPS counters and graph for this app run. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in startup.log are microseconds. Logging is asynchronous and bounded.
+Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the seven supported profiles. Diagnostics always start off. Open the two-finger menu and choose Stream settings > Performance overlay to toggle the FPS counters and graph for this app run. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in the log are microseconds. Logging is asynchronous and bounded.
 
 During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
 
-### Videodec2 comparison
+### Hardware decoding in 0.2.13
 
-Use Stream quality to select 1080p / 60 FPS (HW1) or (HW2) and reconnect. Both request 20 Mbps. HW2 is the previous depth. Since 0.2.12 decoded surfaces are in CPU-cached Onion memory instead of Garlic for both; compare COPY with 0.2.11 to see the effect. If HW1 initialization fails, HW2 is tried before software. The mint line in the optional performance overlay reports the active depth. API is average time inside the decoder call, COPY is average NV12 transfer time and AGE is average input-to-output time (including buffering and copy), in microseconds. Q is peak pending count after each decode, LAG is maximum input sequence distance and FIFO counts frames matched without a picture tag. A nonzero FIFO makes AGE and LAG estimates. Per-second samples including maxima are in startup.log. The Steam ticket timestamps are unchanged.
+All HW profiles now use pipeline depth 1, so a frame is not held until the next one arrives. Depth 2 is tried if depth 1 cannot start, then software. Decoded surfaces are in CPU-cached Onion memory instead of Garlic. Steam lowers its target frame rate when the reported decode time is high, so both affect FPS as well as latency. If decoding plus copying still takes longer than one frame interval for two seconds in a row, the app switches to FFmpeg for that session and the overlay shows SW fallback. Not yet verified on a console.
+
+The mint line in the optional performance overlay reports the active depth. API is average time inside the decoder call, COPY is average NV12 transfer time and AGE is average input-to-output time, in microseconds. Q is peak pending count, LAG is the largest number of frames held back and FIFO counts frames matched without a picture tag. Per-second samples including maxima are in the log.
 
 ## Quick start
 
@@ -51,7 +53,7 @@ Version 0.2.4 defaults to **Fit** and applies it automatically as the incoming f
 
 The in-stream overlay shows the current decoder (**HW**, **SW**, or **SW fallback**) and the rates for frames received (**RX**), decoded (**DEC**), and submitted to VideoOut (**OUT**). It also shows average video packet processing and frame preparation times in microseconds. Frame preparation includes conversion directly into the display buffer.
 
-The PS4 log at `/data/steam-remote-ps4/startup.log` records connection stages, decoder fallback errors, and periodic frame rates. If RX drops, compare that interval with `logs/streaming_log.txt` in the Steam installation on your PC. If RX and DEC stay steady while OUT drops, investigate the PS4 display path. Share relevant log excerpts without pairing files.
+Each launch writes its own log to `/data/steam-remote-ps4-logs/`, which can be opened over FTP. The newest 30 are kept. They record connection stages, decoder fallback errors, and periodic frame rates. If RX drops, compare that interval with `logs/streaming_log.txt` in the Steam installation on your PC. If RX and DEC stay steady while OUT drops, investigate the PS4 display path. Share relevant log excerpts without pairing files.
 
 - `Pairing (7)` means Steam rejected the pairing request.
 - `Stream (7)` means Steam reported missing drivers on the PC.

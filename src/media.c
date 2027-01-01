@@ -52,6 +52,10 @@ typedef struct {
     unsigned max_api, max_copy, max_age;
 } HwSample;
 static HwSample hw;
+/* Steam answers slow decoding by cutting the stream to 15 FPS. If Videodec2
+ * misses the frame interval for this many seconds in a row, use FFmpeg. */
+enum { SLOW_SECONDS = 2, SLOW_MIN_FRAMES = 5 };
+static unsigned frame_budget_us = 16666, slow_seconds;
 static pthread_mutex_t metrics_lock = PTHREAD_MUTEX_INITIALIZER;
 static char last_sample[96];
 
@@ -62,7 +66,8 @@ void media_hw_label(char *label, unsigned capacity)
     pthread_mutex_unlock(&metrics_lock);
 }
 
-static void record_hw(Ps4DecodeTiming t, bool output, unsigned age, unsigned lag,
+/* Returns true when hardware decoding is too slow for the selected frame rate. */
+static bool record_hw(Ps4DecodeTiming t, bool output, unsigned age, unsigned lag,
                       bool fifo, bool reordered)
 {
     uint64_t now = sceKernelGetProcessTime();
@@ -80,7 +85,7 @@ static void record_hw(Ps4DecodeTiming t, bool output, unsigned age, unsigned lag
         if (t.copy_us > hw.max_copy) hw.max_copy = t.copy_us;
     } else ++hw.empty;
     if (native_pending_count > hw.pending) hw.pending = native_pending_count;
-    if (now - hw.since < 1000000) return;
+    if (now - hw.since < 1000000) return false;
     unsigned n = hw.frames ? hw.frames : 1;
     unsigned api = (unsigned)(hw.api / hw.calls), copy = (unsigned)(hw.copy / n);
     unsigned total = (unsigned)(hw.age / n);
@@ -94,7 +99,9 @@ static void record_hw(Ps4DecodeTiming t, bool output, unsigned age, unsigned lag
     snprintf(last_sample, sizeof(last_sample), "HW%u API %u COPY %u AGE %u us Q %u LAG %u FIFO %u",
              atomic_load(&active_depth), api, copy, total, hw.pending, hw.lag, hw.fifo);
     pthread_mutex_unlock(&metrics_lock);
+    slow_seconds = hw.frames >= SLOW_MIN_FRAMES && api + copy > frame_budget_us ? slow_seconds + 1 : 0;
     hw = (HwSample){.since = now};
+    return slow_seconds >= SLOW_SECONDS;
 }
 
 
@@ -268,6 +275,7 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
         if (!result) {
             atomic_store(&active_depth, actual);
             hw = (HwSample){.since = sceKernelGetProcessTime()};
+            slow_seconds = 0;
             pthread_mutex_lock(&metrics_lock);
             snprintf(last_sample, sizeof(last_sample), "HW%u measuring...", actual);
             pthread_mutex_unlock(&metrics_lock);
@@ -651,7 +659,7 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
     result = ps4_video_decode(native_decoder, IHS_BufferPointer(buffer), buffer->size, native_sequence,
                               (flags & IHS_StreamVideoFrameKeyFrame) != 0, frame, &timing);
     if (!result) {
-        record_hw(timing, false, 0, 0, false, false);
+        (void)record_hw(timing, false, 0, 0, false, false);
         return IHS_StreamVideoSubmitOK;
     }
     if (result < 0) goto fallback;
@@ -674,8 +682,13 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
     memmove(&native_pending[found], &native_pending[found + 1],
             (native_pending_count - found) * sizeof(native_pending[0]));
     publish_decoded_frame();
-    record_hw(timing, true, age, lag, fifo, found != 0);
+    const bool too_slow = record_hw(timing, true, age, lag, fifo, found != 0);
     if (first) startup_log_step("Videodec2 produced its first NV12 frame");
+    if (too_slow) {
+        startup_log_step("Videodec2 is too slow for this frame rate");
+        result = AVERROR(ETIMEDOUT);
+        goto fallback;
+    }
     return IHS_StreamVideoSubmitOK;
 
 fallback:
@@ -906,7 +919,7 @@ static void video_stop_tracked(IHS_Session *session, const IHS_VideoEpochInfo *e
     video_stop(session, context);
 }
 
-bool media_attach(IHS_Session *session, unsigned hardware)
+bool media_attach(IHS_Session *session, unsigned hardware, unsigned fps)
 {
     static const IHS_StreamVideoCallbacks video = {
         .startTracked = video_start_tracked, .submitTracked = video_submit, .stopTracked = video_stop_tracked,
@@ -921,6 +934,7 @@ bool media_attach(IHS_Session *session, unsigned hardware)
     latest_frame = av_frame_alloc();
     display_frame = av_frame_alloc();
     prefer_hardware = hardware;
+    frame_budget_us = 1000000 / (fps ? fps : 60);
     if (!latest_frame || !display_frame || !IHS_SessionSetVideoTrackingIdentity(session, ++session_identity)) {
         media_discard();
         return false;

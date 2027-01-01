@@ -5,7 +5,7 @@
 
 enum { VIDEO_DECODER_THREADS = 3 };
 
-bool media_attach(IHS_Session *session, unsigned depth);
+bool media_attach(IHS_Session *session, unsigned depth, unsigned fps);
 bool media_present(ScreenArea area, const ScreenCalibration *calibration, bool redraw, const char *diagnostics, const float *cursor);
 void media_discard(void);
 

@@ -530,7 +530,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
     tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.12");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.13");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.
@@ -570,7 +570,7 @@ void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned 
             tv_text(f,85,y+16,26,720,c,names[i]);
             tv_text(f,860,y+16,25,1200,c,values[i]);
         }
-        tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection.");
+        tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection. Logs for FTP: /data/steam-remote-ps4-logs");
     }else{
         shell(f,"Computers",tab?"X   Settings      O   Back":pair?"X   Pair selected PC      O   Back":
               "");

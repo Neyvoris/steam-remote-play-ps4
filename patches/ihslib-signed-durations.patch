@@ -1,0 +1,16 @@
+--- a/src/session/frame_stats.c
++++ b/src/session/frame_stats.c
+@@ -61,8 +61,11 @@ enum {
+  * keeps timestamps that crossed the uint32 boundary correct (16.16 wraps
+  * every ~18.2 hours; the cost is one cast). */
+ static float ticks_to_ms(uint32_t earlier, uint32_t later) {
+-    uint32_t delta = later - earlier;
+-    return (float)delta * (1000.0f / 65536.0f);
++    /* Peer stamps are mapped through an estimated clock offset, so a fast packet
++     * can appear to arrive a tick before it was sent. Unsigned math would turn
++     * that into 18 hours and ruin the average that Steam adapts to. */
++    int32_t delta = (int32_t)(later - earlier);
++    return delta > 0 ? (float)delta * (1000.0f / 65536.0f) : 0.0f;
+ }
+ 
+ IHS_FrameStatsAggregator *IHS_FrameStatsAggregatorCreate(void) {

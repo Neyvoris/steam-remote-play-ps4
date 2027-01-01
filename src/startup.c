@@ -5,12 +5,14 @@
 #include <stdint.h>
 
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 // Never hold the queue lock across filesystem operations. A stalled drive
 // may drop diagnostics, but cannot make the presentation loop wait for I/O.
 enum { LOG_CAPACITY = 128 };
-typedef struct { size_t size; char data[256]; } Entry;
+typedef struct { size_t size; char data[288]; } Entry;
 static Entry queue[LOG_CAPACITY];
 static unsigned head, count;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -18,6 +20,11 @@ static pthread_cond_t available;
 static pthread_t writer;
 static bool stopping;
 static int log_fd = -1;
+static uint64_t opened_at;
+
+/* A forgotten stream must not fill the console's drive. */
+static const size_t log_limit = 8 * 1024 * 1024;
+static size_t log_written;
 
 static void *write_log(void *unused)
 {
@@ -33,6 +40,8 @@ static void *write_log(void *unused)
         head = (head + 1) % LOG_CAPACITY;
         --count;
         pthread_mutex_unlock(&lock);
+        if (log_written + e.size > log_limit) continue;
+        log_written += e.size;
         for (size_t pos = 0; pos < e.size;) {
             int n = sceKernelWrite(log_fd, e.data + pos, e.size - pos);
             if (n <= 0) break;
@@ -42,10 +51,82 @@ static void *write_log(void *unused)
     return NULL;
 }
 
+/* Session logs live outside the pairing folder, so the whole folder can be
+ * shared or opened over FTP without exposing the device secret. */
+#define LOG_DIRECTORY "/data/steam-remote-ps4-logs"
+enum { KEPT_LOGS = 30, LOG_NAME = 40, MAX_LISTED_LOGS = 128 };
+static char log_path[96];
+
+const char *startup_log_path(void)
+{
+    return log_path;
+}
+
+static bool is_log_name(const char *name)
+{
+    const size_t length = strlen(name);
+    return length > 8 && length < LOG_NAME && memcmp(name, "log-", 4) == 0 &&
+           strcmp(name + length - 4, ".txt") == 0;
+}
+
+/* Names start with the date, so alphabetical order is age order. */
+static void remove_old_logs(void)
+{
+    static char names[MAX_LISTED_LOGS][LOG_NAME];
+    unsigned found = 0;
+    const int directory = sceKernelOpen(LOG_DIRECTORY, O_RDONLY | 0x00020000 /* O_DIRECTORY */, 0);
+    if (directory < 0) return;
+    _Alignas(8) static char block[65536];
+    int size;
+    while ((size = sceKernelGetdents(directory, block, sizeof(block))) > 0) {
+        /* FreeBSD 9 dirent: u32 file number, u16 record length, u8 type, u8 name length, name. */
+        for (int at = 0; at + 8 < size;) {
+            uint16_t record;
+            memcpy(&record, block + at + 4, sizeof(record));
+            if (record < 9 || record > size - at) break;
+            const char *name = block + at + 8;
+            if (memchr(name, 0, record - 8) && is_log_name(name) && found < MAX_LISTED_LOGS)
+                strcpy(names[found++], name);
+            at += record;
+        }
+    }
+    sceKernelClose(directory);
+    while (found >= KEPT_LOGS) {
+        unsigned oldest = 0;
+        for (unsigned i = 1; i < found; ++i)
+            if (strcmp(names[i], names[oldest]) < 0) oldest = i;
+        char path[96];
+        snprintf(path, sizeof(path), LOG_DIRECTORY "/%s", names[oldest]);
+        sceKernelUnlink(path);
+        memmove(names[oldest], names[--found], LOG_NAME);
+    }
+}
+
+static int create_log(void)
+{
+    sceKernelMkdir(LOG_DIRECTORY, 0777);
+    sceKernelChmod(LOG_DIRECTORY, 0777); /* mkdir is subject to umask */
+    remove_old_logs();
+    char stamp[24] = "00000000-000000";
+    const time_t now = time(NULL);
+    struct tm *local = now == (time_t)-1 ? NULL : localtime(&now);
+    if (local) strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local);
+    for (unsigned copy = 0; copy < 10; ++copy) {
+        snprintf(log_path, sizeof(log_path), LOG_DIRECTORY "/log-%s-%u.txt", stamp, copy);
+        const int fd = sceKernelOpen(log_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        if (fd >= 0) {
+            sceKernelChmod(log_path, 0666);
+            return fd;
+        }
+    }
+    log_path[0] = 0;
+    return -1;
+}
+
 void startup_log_open(void)
 {
-    sceKernelMkdir("/data/steam-remote-ps4", 0700);
-    log_fd = sceKernelOpen("/data/steam-remote-ps4/startup.log", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    opened_at = sceKernelGetProcessTime();
+    log_fd = create_log();
     if (log_fd < 0) return;
     stopping = false;
     bool ready = pthread_cond_init(&available, NULL) == 0;
@@ -55,7 +136,7 @@ void startup_log_open(void)
         log_fd = -1;
         return;
     }
-    startup_log_step("Steam Remote Play PS4 0.2.12: main entered");
+    startup_log_step("Steam Remote Play PS4 0.2.13: main entered");
 }
 
 bool startup_log_available(void)
@@ -66,10 +147,12 @@ bool startup_log_available(void)
 static void write_step(const char *name, const char *suffix, size_t suffix_len)
 {
     if (log_fd < 0) return;
-    char line[256];
-    size_t length = 0;
-    while (length < sizeof(line) - suffix_len && name[length]) {
-        line[length] = name[length];
+    char line[288];
+    const uint64_t elapsed = (sceKernelGetProcessTime() - opened_at) / 1000;
+    size_t length = (size_t)snprintf(line, 24, "[%6u.%03u] ", (unsigned)(elapsed / 1000), (unsigned)(elapsed % 1000));
+    const size_t prefix = length;
+    while (length < sizeof(line) - suffix_len && name[length - prefix]) {
+        line[length] = name[length - prefix];
         ++length;
     }
     for (size_t i = 0; i < suffix_len; ++i) line[length + i] = suffix[i];

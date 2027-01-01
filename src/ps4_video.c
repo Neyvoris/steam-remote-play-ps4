@@ -8,6 +8,7 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/libkernel.h>
 #include <smmintrin.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -267,6 +268,16 @@ static int read_parameters(Ps4VideoDecoder *state, const uint8_t *data, size_t s
     return state->parameter_size ? 0 : AVERROR_INVALIDDATA;
 }
 
+/* SPS/PPS decide how many frames the decoder may hold back for reordering. */
+static void log_parameters(const Ps4VideoDecoder *state)
+{
+    char line[160] = "H.264 parameters:";
+    size_t used = strlen(line);
+    for (size_t i = 0; i < state->parameter_size && i < 64 && used + 3 < sizeof(line); ++i)
+        used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%02x", i % 4 ? "" : " ", state->parameters[i]);
+    startup_log_step(line);
+}
+
 static int create_compute_queue(Ps4VideoDecoder *state)
 {
     ComputeMemory memory = {.size = sizeof(memory)};
@@ -303,6 +314,7 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     state->height = height;
     int error = read_parameters(state, parameters, parameter_size);
     if (error < 0) goto failed;
+    log_parameters(state);
     error = load_api();
     if (error < 0) goto failed;
     error = create_compute_queue(state);
