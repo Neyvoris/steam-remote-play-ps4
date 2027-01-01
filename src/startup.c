@@ -70,7 +70,7 @@ static bool is_log_name(const char *name)
 }
 
 /* A console without a set clock reports 1970, so files are numbered in order.
- * 0.2.13 names start with an eight-digit date instead and count as older. */
+ * Early test builds used an eight-digit date instead and count as older. */
 static unsigned log_number(const char *name)
 {
     unsigned number = 0, digits = 0;
@@ -155,7 +155,7 @@ void startup_log_open(void)
         log_fd = -1;
         return;
     }
-    startup_log_step("Steam Remote Play PS4 0.2.15: main entered");
+    startup_log_step("Steam Remote Play PS4 0.2.8: main entered");
 }
 
 bool startup_log_available(void)

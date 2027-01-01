@@ -716,7 +716,7 @@ static void shell(uint32_t *f,const char *title)
     if(tm) snprintf(clock_label,sizeof(clock_label),"%02d:%02d",tm->tm_hour,tm->tm_min);
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.15");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.8");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.

@@ -191,7 +191,7 @@ static unsigned step_profile(unsigned profile, bool back)
     return first + (profile - first + (back ? count - 1 : 1)) % count;
 }
 
-/* The file holds the picture height. Versions before 0.2.14 stored an index. */
+/* The file holds the picture height. Earlier versions stored an index. */
 static unsigned load_profile(void)
 {
     FILE *file = fopen(profile_path, "r");
