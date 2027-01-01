@@ -50,7 +50,7 @@ One observed 1080p/60 software session showed RX 59, DEC 59, OUT 11. A later bui
 ## Logs and common errors
 
 - PC log: `logs/streaming_log.txt` under the Steam installation. Look near the time of the test for PS4 client identification, capture resolution, encoder, and frame-rate changes.
-- PS4 logs: `/data/steam-remote-ps4-logs/`. Each launch writes its own `log-<date>-<time>-<n>.txt` with startup, pairing, connection, decoder timing, and frame rates. The newest 30 are kept, up to 8 MB each. The folder is readable over FTP. The separate `/data/steam-remote-ps4` folder holds the pairing secret and stays private.
+- PS4 logs: `/data/steam-remote-ps4-logs/`. Each launch writes its own `log-<number>.txt` (plus the date if the console clock is set; the highest number is the newest) with startup, pairing, connection, decoder timing, and frame rates. The newest 30 are kept, up to 8 MB each. The folder is readable over FTP. The separate `/data/steam-remote-ps4` folder holds the pairing secret and stays private.
 - If an FTP directory listing fails, that alone does not tell you whether the file exists. Avoid changing permissions on pairing data. Share only relevant log excerpts and redact addresses, device names, and account identifiers as needed.
 - Pairing error 7: Steam rejected or could not complete pairing. Retry from the host list and enter the new PIN.
 - Streaming error 2: unlock the Windows desktop. Error 7: Steam reports missing host drivers. Error 8: enable Remote Play. Error 11: Steam requires its Remote Play security PIN.

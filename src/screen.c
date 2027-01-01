@@ -5,8 +5,7 @@
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
-#include "font8x8.h"
-#include "tv_font.h"
+#include "font.h"
 #include <orbis/VideoOut.h>
 #include <orbis/GnmDriver.h>
 #include <orbis/Sysmodule.h>
@@ -152,50 +151,97 @@ ScreenArea screen_video_area(ScreenArea area, int aspect_width, int aspect_heigh
     return area;
 }
 
+static const int output_sizes[][2] = {{PRO_WIDTH, PRO_HEIGHT}, {2560, 1440},
+                                      {VIDEO_WIDTH, VIDEO_HEIGHT}, {SCREEN_WIDTH, SCREEN_HEIGHT}};
+enum { OUTPUT_SIZES = sizeof(output_sizes) / sizeof(*output_sizes) };
+static bool rejected[OUTPUT_SIZES];
+static int requested_height = VIDEO_HEIGHT;
+
+bool screen_is_pro(void)
+{
+    return sceKernelIsNeoMode() == 1;
+}
+
+static bool output_usable(unsigned index, const OrbisVideoOutResolutionStatus *resolution)
+{
+    const int height = output_sizes[index][1];
+    if (rejected[index]) return false;
+    if (height == PRO_HEIGHT) return screen_is_pro() && resolution->height >= PRO_HEIGHT;
+    if (height > VIDEO_HEIGHT) return screen_is_pro() && resolution->height > VIDEO_HEIGHT;
+    if (height == VIDEO_HEIGHT) return !resolution->height || resolution->height >= VIDEO_HEIGHT;
+    return true;
+}
+
+static int try_output(unsigned index)
+{
+    if (handle < 0) {
+        handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, NULL);
+        if (handle < 0) return handle;
+    }
+    int rc = register_buffers(output_sizes[index][0], output_sizes[index][1]);
+    if (rc >= 0) return 0;
+    startup_log_result("VideoOut refused buffers of height", output_sizes[index][1]);
+    startup_log_result("VideoOut result", rc);
+    screen_shutdown();
+    return rc;
+}
+
+/* Use the smallest size that holds the requested height, then larger sizes,
+ * then smaller ones. The console scales the buffers to the TV. */
 static int open_display(int height)
 {
+    /* In the Pro's own mode VideoOut may refuse to flip 720p buffers. */
+    if (height < VIDEO_HEIGHT && screen_is_pro()) height = VIDEO_HEIGHT;
     startup_log_step("sceVideoOutOpen");
     handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, NULL);
     if (handle < 0) return handle;
     OrbisVideoOutResolutionStatus resolution = {0};
-    if (height == VIDEO_HEIGHT &&
-        (sceVideoOutGetResolutionStatus(handle, &resolution) < 0 || !resolution.height ||
-         resolution.height >= VIDEO_HEIGHT)) {
-        int rc = register_buffers(VIDEO_WIDTH, VIDEO_HEIGHT);
-        if (rc >= 0) return 0;
-        startup_log_result("1080p VideoOut unavailable", rc);
-        screen_shutdown();
-        if (handle >= 0) return rc;
-        handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, NULL);
-        if (handle < 0) return handle;
+    if (sceVideoOutGetResolutionStatus(handle, &resolution) < 0) resolution.height = 0;
+    startup_log_result("TV output height", (int)resolution.height);
+    int rc = -1;
+    for (unsigned i = OUTPUT_SIZES; i-- > 0;) {
+        if (output_sizes[i][1] < height || !output_usable(i, &resolution)) continue;
+        if ((rc = try_output(i)) >= 0) return 0;
+        if (handle >= 0) return rc; /* VideoOut did not close. */
     }
-    int rc = register_buffers(SCREEN_WIDTH, SCREEN_HEIGHT);
-    if (rc < 0) screen_shutdown();
-    return rc < 0 ? rc : 0;
+    for (unsigned i = 0; i < OUTPUT_SIZES; ++i) {
+        if (output_sizes[i][1] >= height || !output_usable(i, &resolution)) continue;
+        if ((rc = try_output(i)) >= 0) return 0;
+        if (handle >= 0) return rc;
+    }
+    screen_shutdown();
+    return rc;
 }
 
 int screen_init(void)
 {
     startup_log_result("load VideoOut module",
                        (int)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT));
+    startup_log_result("PS4 Pro mode", screen_is_pro());
     return open_display(VIDEO_HEIGHT);
 }
 
 int screen_set_stream_height(int height)
 {
-    if (height == output_height) return 0;
-    int previous_height = output_height;
+    if (height == requested_height) return 0;
     screen_shutdown();
     if (handle >= 0) {
         startup_log_step("VideoOut kept the previous buffers");
         return 0;
     }
-    int result = open_display(height);
-    if (result < 0 && handle < 0) {
-        startup_log_result("VideoOut mode change failed", result);
-        result = open_display(previous_height);
-    }
-    return result;
+    requested_height = height;
+    return open_display(height);
+}
+
+bool screen_reject_output(void)
+{
+    /* 1080p and, outside the Pro's mode, 720p are the sizes to fall back to. */
+    if (output_height <= VIDEO_HEIGHT) return false;
+    for (unsigned i = 0; i < OUTPUT_SIZES; ++i)
+        if (output_sizes[i][1] == output_height) rejected[i] = true;
+    startup_log_result("Display buffers given up, height", output_height);
+    screen_shutdown();
+    return handle < 0 && open_display(requested_height) >= 0;
 }
 
 void screen_shutdown(void)
@@ -305,7 +351,12 @@ int screen_present(void)
 {
     if (handle < 0) return -1;
     int rc = sceVideoOutSubmitFlip(handle, (int)draw_buffer_index, ORBIS_VIDEO_OUT_FLIP_VSYNC, flip);
-    if (rc < 0) return rc;
+    if (rc < 0) {
+        static int logged;
+        if (logged < 4) { ++logged; startup_log_result("VideoOut flip", rc); }
+        screen_reject_output();
+        return rc;
+    }
     submitted_flip = flip;
     buffer_flips[draw_buffer_index] = flip++;
     (void)sceGnmSubmitDone();
@@ -331,31 +382,64 @@ static void rect(uint32_t *fb, int x, int y, int w, int h, uint32_t color)
     }
 }
 
-static void text(uint32_t *fb, int x, int y, int scale, uint32_t color, const char *label)
+static uint32_t blend_text(uint32_t background, uint32_t foreground, unsigned alpha)
 {
-    for (const unsigned char *ch = (const unsigned char *)label;
-         *ch && x + 8 * scale < SCREEN_WIDTH - 66; ch++, x += 8 * scale) {
-        unsigned glyph = *ch >= 32 && *ch < 127 ? *ch : '?';
-        for (int row = 0; row < 8; row++) {
-            for (int col = 0; col < 8; col++) {
-                if (font8x8_basic[glyph][row] & (1u << col))
-                    rect(fb, x + col * scale, y + row * scale, scale, scale, color);
+    uint32_t result = 0xff000000;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const unsigned bg = (background >> shift) & 255;
+        const unsigned fg = (foreground >> shift) & 255;
+        result |= ((bg * (255 - alpha) + fg * alpha + 127) / 255) << shift;
+    }
+    return result;
+}
+
+/* Reading the write-combined display buffer is very slow. During a stream,
+ * text sits on a panel of known color: pass it as background to avoid reads.
+ * With background 0 the edge pixels are blended with what is already drawn. */
+static void draw_text(uint32_t *fb, int x, int y, int size, int limit, uint32_t color, uint32_t background,
+                      bool heavy, const char *label)
+{
+    const int pixels = size * output_width / SCREEN_WIDTH;
+    const int line_top = y * output_height / SCREEN_HEIGHT;
+    const int right = clamp(limit, 0, SCREEN_WIDTH) * output_width / SCREEN_WIDTH;
+    int pen = x * output_width / SCREEN_WIDTH * 64;
+    for (const unsigned char *ch = (const unsigned char *)label; *ch; ++ch) {
+        const int advance = font_advance(heavy, pixels, *ch);
+        const FontGlyph *glyph = font_glyph(heavy, pixels, *ch);
+        if (!glyph || (pen + advance + 63) / 64 > right) break;
+        const int left = (pen + 32) / 64 + glyph->left, top = line_top + glyph->top;
+        const int first = left < 0 ? -left : 0;
+        const int last = left + glyph->width > right ? right - left : glyph->width;
+        for (int row = top < 0 ? -top : 0; row < glyph->height && top + row < output_height; ++row) {
+            const uint8_t *source = glyph->coverage + row * glyph->width;
+            uint32_t *dest = fb + (top + row) * output_width + left;
+            for (int col = first; col < last; ++col) {
+                const unsigned alpha = source[col];
+                if (alpha == 255) dest[col] = color;
+                else if (alpha) dest[col] = blend_text(background ? background : dest[col], color, alpha);
             }
         }
+        pen += advance;
     }
+}
+
+static void tv_text(uint32_t *fb, int x, int y, int size, int limit, uint32_t color, const char *label)
+{
+    draw_text(fb, x, y, size, limit, color, 0, false, label);
 }
 
 void screen_diagnostics_overlay(uint32_t *fb, const char *label)
 {
-    rect(fb, 40, 32, 1190, 36, 0xff101010);
+    const uint32_t back = 0xff101010;
+    rect(fb, 40, 32, 1190, 36, back);
     const char *extra = strchr(label, '\n');
+    char first[96];
+    snprintf(first, sizeof(first), "%.*s", extra ? (int)(extra - label) : (int)strlen(label), label);
+    draw_text(fb, 52, 38, 20, 1220, 0xffffffff, back, false, first);
     if (extra) {
-        char first[78];
-        snprintf(first, sizeof(first), "%.*s", (int)(extra-label), label);
-        text(fb, 52, 42, 2, 0xffffffff, first);
-        rect(fb, 40, 120, 1190, 36, 0xff101010);
-        text(fb, 52, 130, 2, 0xffb7e697, extra+1);
-    } else text(fb, 52, 42, 2, 0xffffffff, label);
+        rect(fb, 40, 120, 1190, 36, back);
+        draw_text(fb, 52, 126, 20, 1220, 0xffb7e697, back, false, extra + 1);
+    }
     rect(fb, 40, 68, 308, 52, 0xff101010);
     for (unsigned i = 0; i < 100; ++i) {
         unsigned gap = history[(pos + i) % 100];
@@ -381,19 +465,20 @@ void screen_calibration_overlay(uint32_t *fb, const ScreenCalibration *calibrati
         rect(fb, area.left, area.top, 38, 8, accent);
         rect(fb, area.left, area.top, 8, 38, accent);
     }
-    rect(fb, 196, 231, 888, 258, 0xff100d0c);
+    const uint32_t back = 0xff100d0c;
+    rect(fb, 196, 231, 888, 258, back);
     rect(fb, 196, 231, 888, 4, accent);
-    text(fb, 224, 257, 4, border, "Screen settings");
+    draw_text(fb, 224, 247, 36, 1060, border, back, true, "Screen settings");
     char detail[56];
     snprintf(detail, sizeof(detail), "%s: %d, %d    Mode: %s",
              calibration->bottom_right ? "Bottom-right" : "Top-left",
              calibration->bottom_right ? area.right : area.left,
              calibration->bottom_right ? area.bottom : area.top,
              area.fill ? "Fill" : "Fit");
-    text(fb, 224, 313, 2, accent, detail);
-    text(fb, 224, 355, 2, border, "L1 Top-left   R1 Bottom-right   D-pad Move");
-    text(fb, 224, 395, 2, border, "TRIANGLE Fit/Fill   SQUARE Reset");
-    text(fb, 224, 435, 2, border, calibration->save_failed ?
+    draw_text(fb, 224, 309, 22, 1060, accent, back, false, detail);
+    draw_text(fb, 224, 351, 22, 1060, border, back, false, "L1 Top-left   R1 Bottom-right   D-pad Move");
+    draw_text(fb, 224, 391, 22, 1060, border, back, false, "TRIANGLE Fit/Fill   SQUARE Reset");
+    draw_text(fb, 224, 431, 22, 1060, border, back, false, calibration->save_failed ?
          "Save failed. CROSS Retry   CIRCLE Cancel" : "CROSS Save   CIRCLE Cancel");
 }
 
@@ -412,44 +497,6 @@ bool screen_calibration_preview(const ScreenCalibration *calibration)
 static const uint32_t ink = 0xffffffff, muted = 0xffc9c5c4;
 static const uint32_t focus = 0xffb7e697, panel = 0xff292524, backdrop = 0xff100d0c;
 
-static uint32_t blend_text(uint32_t background, uint32_t foreground, unsigned alpha)
-{
-    uint32_t result = 0xff000000;
-    for (unsigned shift = 0; shift < 24; shift += 8) {
-        const unsigned bg = (background >> shift) & 255;
-        const unsigned fg = (foreground >> shift) & 255;
-        result |= ((bg * (255 - alpha) + fg * alpha + 127) / 255) << shift;
-    }
-    return result;
-}
-
-static void tv_text(uint32_t *fb, int x, int y, int size, int limit, uint32_t color, const char *label)
-{
-    int target_x = x * output_width / SCREEN_WIDTH;
-    const int target_y = y * output_height / SCREEN_HEIGHT;
-    const int scale = size * output_width / SCREEN_WIDTH;
-    const int right = limit * output_width / SCREEN_WIDTH;
-    for (const unsigned char *ch = (const unsigned char *)label; *ch; ++ch) {
-        const unsigned glyph = (*ch >= 32 && *ch <= 126 ? *ch : '?') - 32;
-        const int advance = (tv_advance[glyph] * scale + 16) / TV_FONT_SIZE;
-        if (target_x + advance > right) break;
-        if (*ch != ' ') {
-            const uint8_t *coverage = tv_coverage + glyph * TV_GLYPH_WIDTH * TV_GLYPH_HEIGHT;
-            const int width = TV_GLYPH_WIDTH * scale / TV_FONT_SIZE;
-            const int height = TV_GLYPH_HEIGHT * scale / TV_FONT_SIZE;
-            for (int row = 0; row < height && target_y + row < output_height; ++row) {
-                const uint8_t *source = coverage + row * TV_FONT_SIZE / scale * TV_GLYPH_WIDTH;
-                uint32_t *dest = fb + (target_y + row) * output_width + target_x;
-                for (int col = 0; col < width && target_x + col < right; ++col) {
-                    const unsigned alpha = source[col * TV_FONT_SIZE / scale];
-                    if (alpha) dest[col] = blend_text(dest[col], color, alpha);
-                }
-            }
-        }
-        target_x += advance;
-    }
-}
-
 static void box(uint32_t *f,int x,int y,int w,int h,int r,uint32_t c)
 {
     rect(f,x,y+r,w,h-2*r,c);
@@ -463,8 +510,7 @@ static void box(uint32_t *f,int x,int y,int w,int h,int r,uint32_t c)
 
 static void bold(uint32_t *f,int x,int y,int size,int limit,uint32_t c,const char *s)
 {
-    tv_text(f,x,y,size,limit,c,s);
-    tv_text(f,x+1,y,size,limit,c,s);
+    draw_text(f,x,y,size,limit,c,0,true,s);
 }
 
 static void monitor(uint32_t *f,int x,int y,int u,uint32_t c,uint32_t bg)
@@ -497,7 +543,7 @@ static void brand(uint32_t *f,int x,int y)
         rect(f,x+i,y+15+i/2,2,5,backdrop);
     }
     box(f,x+7,y+17,10,10,5,backdrop);
-    bold(f,x+43,y,25,x+245,ink,"Remote Play");
+    draw_text(f,x+43,y,25,x+245,ink,backdrop,true,"Remote Play");
 }
 
 static void hints(uint32_t *f,int x,int y,bool session)
@@ -506,17 +552,17 @@ static void hints(uint32_t *f,int x,int y,bool session)
         rect(f,x+i,y+i,3,3,focus);
         rect(f,x+16-i,y+i,3,3,focus);
     }
-    tv_text(f,x+30,y-4,session?19:22,x+155,ink,session?"Select":"Connect");
+    draw_text(f,x+30,y-4,session?19:22,x+155,ink,backdrop,false,session?"Select":"Connect");
     x+=session?141:167;
     if(!session){
         box(f,x,y,20,20,3,0xffb978ed);
         box(f,x+3,y+3,14,14,1,backdrop);
-        tv_text(f,x+31,y-4,22,x+190,ink,"Pair again");
+        draw_text(f,x+31,y-4,22,x+190,ink,backdrop,false,"Pair again");
         x+=190;
     }
     box(f,x,y,20,20,10,0xff8081ff);
     box(f,x+3,y+3,14,14,7,backdrop);
-    tv_text(f,x+31,y-4,session?19:22,x+135,ink,session?"Close":"Exit");
+    draw_text(f,x+31,y-4,session?19:22,x+135,ink,backdrop,false,session?"Close":"Exit");
 }
 
 static void shell(uint32_t *f,const char *title,const char *footer)
@@ -530,7 +576,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
     tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.13");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.14");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.
@@ -650,16 +696,17 @@ bool screen_sheet(bool open,bool desktop,bool settings,int row,bool stats,const 
 void screen_sheet_draw(uint32_t *f)
 {
     if(!sheet.progress)return;
-    const char *items[]={"Resume",sheet.desktop?"Switch to Big Picture":"Switch to desktop",
+    const char *items[]={"Resume","Steam button",
+                         sheet.desktop?"Open Big Picture":"Reopen Big Picture","Open desktop",
                          "Screen size","Stream settings","Disconnect"};
     const char *options[]={sheet.profile,sheet.stats?"Performance overlay: On":"Performance overlay: Off","Back"};
-    int n=sheet.settings?3:5;
-    int x=42-38*(1000-sheet.progress)/1000,y=143;
+    int n=sheet.settings?3:7;
+    int x=42-38*(1000-sheet.progress)/1000,y=sheet.settings?143:96;
     int h=156+n*53;
     box(f,x,y,398,h,19,0xff484543);
     box(f,x+1,y+1,396,h-2,18,backdrop);
     brand(f,x+21,y+17);
-    bold(f,x+21,y+59,29,x+382,ink,sheet.settings?"Stream settings":"Session menu");
+    draw_text(f,x+21,y+59,29,x+382,ink,backdrop,true,sheet.settings?"Stream settings":"Session menu");
     int step=ease(sceKernelGetProcessTime()-sheet.move,120000);
     int target=sheet.row*53;
     int offset=(sheet.from-target)*(1000-step)/1000;
@@ -669,18 +716,19 @@ void screen_sheet_draw(uint32_t *f)
         uint32_t bg=active?focus:panel,c=active?backdrop:ink;
         if(active)box(f,x+16,top-2,366,49,10,ink);
         box(f,x+18,top,362,45,9,bg);
-        if(!sheet.settings&&i==1)monitor(f,x+35,top+15,1,c,bg);
-        else if(!sheet.settings&&i==3)gear(f,x+43,top+22,c,bg);
+        if(!sheet.settings&&(i==2||i==3))monitor(f,x+35,top+15,1,c,bg);
+        else if(!sheet.settings&&i==5)gear(f,x+43,top+22,c,bg);
         else if(!sheet.settings&&i==0){
             for(int j=0;j<12;j++)rect(f,x+38+j,top+11+j,1,24-j*2,c);
-        }else if(!sheet.settings&&i==2){
+        }else if(!sheet.settings&&i==1)box(f,x+34,top+13,19,19,9,c);
+        else if(!sheet.settings&&i==4){
             rect(f,x+33,top+14,21,17,c);
             rect(f,x+35,top+16,17,13,bg);
-        }else tv_text(f,x+34,top+7,22,x+60,c,(!sheet.settings||i==2)?"<":">");
-        tv_text(f,x+71,top+8,22,x+375,c,sheet.settings?options[i]:items[i]);
+        }else draw_text(f,x+34,top+7,22,x+60,c,bg,false,(!sheet.settings||i==2)?"<":">");
+        draw_text(f,x+71,top+8,22,x+375,c,bg,false,sheet.settings?options[i]:items[i]);
     }
     box(f,x+6,y+119+target+offset,4,22,2,focus);
-    if(sheet.settings)tv_text(f,x+22,y+h-40,18,x+385,ink,
+    if(sheet.settings)draw_text(f,x+22,y+h-40,18,x+385,ink,backdrop,false,
         sheet.row==1?"X   Toggle FPS graph    O   Back":sheet.row==2?"X   Back     O   Back":"X   Next profile     O   Back");
     else hints(f,x+23,y+h-37,true);
 }

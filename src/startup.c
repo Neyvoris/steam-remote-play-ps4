@@ -69,13 +69,29 @@ static bool is_log_name(const char *name)
            strcmp(name + length - 4, ".txt") == 0;
 }
 
-/* Names start with the date, so alphabetical order is age order. */
-static void remove_old_logs(void)
+/* A console without a set clock reports 1970, so files are numbered in order.
+ * 0.2.13 names start with an eight-digit date instead and count as older. */
+static unsigned log_number(const char *name)
 {
+    unsigned number = 0, digits = 0;
+    for (const char *at = name + 4; *at >= '0' && *at <= '9'; ++at, ++digits) number = number * 10 + (unsigned)(*at - '0');
+    return digits && digits < 8 ? number : 0;
+}
+
+static bool older_log(const char *a, const char *b)
+{
+    const unsigned first = log_number(a), second = log_number(b);
+    return first != second ? first < second : strcmp(a, b) < 0;
+}
+
+/* Returns the number for the next log. */
+static unsigned remove_old_logs(void)
+{
+    unsigned newest = 0;
     static char names[MAX_LISTED_LOGS][LOG_NAME];
     unsigned found = 0;
     const int directory = sceKernelOpen(LOG_DIRECTORY, O_RDONLY | 0x00020000 /* O_DIRECTORY */, 0);
-    if (directory < 0) return;
+    if (directory < 0) return 1;
     _Alignas(8) static char block[65536];
     int size;
     while ((size = sceKernelGetdents(directory, block, sizeof(block))) > 0) {
@@ -85,8 +101,10 @@ static void remove_old_logs(void)
             memcpy(&record, block + at + 4, sizeof(record));
             if (record < 9 || record > size - at) break;
             const char *name = block + at + 8;
-            if (memchr(name, 0, record - 8) && is_log_name(name) && found < MAX_LISTED_LOGS)
+            if (memchr(name, 0, record - 8) && is_log_name(name) && found < MAX_LISTED_LOGS) {
+                if (log_number(name) > newest) newest = log_number(name);
                 strcpy(names[found++], name);
+            }
             at += record;
         }
     }
@@ -94,25 +112,26 @@ static void remove_old_logs(void)
     while (found >= KEPT_LOGS) {
         unsigned oldest = 0;
         for (unsigned i = 1; i < found; ++i)
-            if (strcmp(names[i], names[oldest]) < 0) oldest = i;
+            if (older_log(names[i], names[oldest])) oldest = i;
         char path[96];
         snprintf(path, sizeof(path), LOG_DIRECTORY "/%s", names[oldest]);
         sceKernelUnlink(path);
         memmove(names[oldest], names[--found], LOG_NAME);
     }
+    return newest + 1;
 }
 
 static int create_log(void)
 {
     sceKernelMkdir(LOG_DIRECTORY, 0777);
     sceKernelChmod(LOG_DIRECTORY, 0777); /* mkdir is subject to umask */
-    remove_old_logs();
-    char stamp[24] = "00000000-000000";
+    const unsigned number = remove_old_logs();
+    char stamp[24] = "";
     const time_t now = time(NULL);
     struct tm *local = now == (time_t)-1 ? NULL : localtime(&now);
-    if (local) strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local);
+    if (local && local->tm_year >= 120) strftime(stamp, sizeof(stamp), "-%Y%m%d-%H%M%S", local);
     for (unsigned copy = 0; copy < 10; ++copy) {
-        snprintf(log_path, sizeof(log_path), LOG_DIRECTORY "/log-%s-%u.txt", stamp, copy);
+        snprintf(log_path, sizeof(log_path), LOG_DIRECTORY "/log-%05u%s.txt", (number + copy) % 10000000, stamp);
         const int fd = sceKernelOpen(log_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
         if (fd >= 0) {
             sceKernelChmod(log_path, 0666);
@@ -136,7 +155,7 @@ void startup_log_open(void)
         log_fd = -1;
         return;
     }
-    startup_log_step("Steam Remote Play PS4 0.2.13: main entered");
+    startup_log_step("Steam Remote Play PS4 0.2.14: main entered");
 }
 
 bool startup_log_available(void)

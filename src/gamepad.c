@@ -100,6 +100,14 @@ void gamepad_set_local(bool local)
     atomic_store(&local_input, local);
 }
 
+enum { STEAM_BUTTON = 1u << 5, STEAM_PRESS_US = 150000 };
+static atomic_uint_fast64_t steam_press_end;
+
+void gamepad_press_steam(void)
+{
+    atomic_store(&steam_press_end, sceKernelGetProcessTime() + STEAM_PRESS_US);
+}
+
 /* Generic Gamepad RAW V2, as advertised by IHSlib. */
 typedef struct __attribute__((packed)) {
     int16_t axes[6];
@@ -131,6 +139,7 @@ static PadReport current_report(unsigned slot)
 {
     const OrbisPadData state = read_pad(slot);
     PadReport report = {.version = 3};
+    if (slot == 0 && sceKernelGetProcessTime() < atomic_load(&steam_press_end)) report.buttons |= STEAM_BUTTON;
     if (!state.connected || (slot == 0 && atomic_load(&local_input))) return report;
     /* Steam uses SDL's button positions in this report. */
     static const uint32_t map[] = {
@@ -143,6 +152,10 @@ static PadReport current_report(unsigned slot)
     uint32_t buttons = state.buttons;
     if (slot == 0 && (buttons & GAMEPAD_EXIT) == GAMEPAD_EXIT) buttons &= ~GAMEPAD_EXIT;
     if (slot == 0 && (buttons & GAMEPAD_SCREEN) == GAMEPAD_SCREEN) buttons &= ~GAMEPAD_SCREEN;
+    if (slot == 0 && (buttons & GAMEPAD_STEAM) == GAMEPAD_STEAM) {
+        buttons &= ~GAMEPAD_STEAM;
+        report.buttons |= STEAM_BUTTON;
+    }
     if (slot == 0) buttons &= ~ORBIS_PAD_BUTTON_TOUCH_PAD;
     for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
         if (buttons & map[i]) report.buttons |= 1u << i;

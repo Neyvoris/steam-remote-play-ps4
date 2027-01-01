@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(SteamRemotePlayPS4 C)
+project(SteamRemotePlayPS4 C ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(DEPS "$ENV{PS4_DEPS}" CACHE PATH "Pinned source and FFmpeg dependency directory")
@@ -32,7 +32,9 @@ set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${DEPS}/opus" opus EXCLUDE_FROM_ALL)
 
-add_executable(steam-remote-ps4.elf src/main.c src/screen.c src/media.c src/ps4_video.c src/gamepad.c src/startup.c src/updates.c)
+add_executable(steam-remote-ps4.elf src/main.c src/screen.c src/font.c src/font_data.S src/media.c src/ps4_video.c src/gamepad.c src/startup.c src/updates.c)
+set_source_files_properties(src/font_data.S PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}/assets"
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Regular.ttf;${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Bold.ttf")
 target_include_directories(steam-remote-ps4.elf PRIVATE "${FFMPEG}/include" "${IHS}/src" "${DEPS}/mbedtls/include")
 target_compile_options(steam-remote-ps4.elf PRIVATE -Wall -Wextra)
 target_link_libraries(steam-remote-ps4.elf PRIVATE ihs crypto opus

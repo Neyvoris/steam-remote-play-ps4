@@ -102,6 +102,7 @@ typedef struct {
     int (*decoder_destroy)(void *);
     int (*decode)(void *, const DecoderInput *, DecoderSurface *, DecoderOutput *);
     int (*picture)(const DecoderOutput *, AvcPicture *, void *);
+    int (*reset)(void *);
 } DecoderApi;
 
 typedef struct {
@@ -114,6 +115,8 @@ enum {
     PAGE_BYTES = 65536, MAX_DEPTH = 2, ACCESS_UNIT_SLOTS = MAX_DEPTH + 1,
     SURFACE_SLOTS = 8, MAX_AU_BYTES = 2 * 1024 * 1024, MAX_PARAMETERS = 64 * 1024
 };
+/* The values match shadPS4 and the code returned by a real console. */
+static const int VIDEODEC2_NEW_SEQUENCE = (int)0x811d0300;
 static DecoderApi api;
 static bool loaded, native_failed_to_close;
 
@@ -122,7 +125,7 @@ struct Ps4VideoDecoder {
     DirectMemory compute, cpu, gpu, shared, surfaces, inputs;
     size_t surface_stride, input_stride;
     unsigned surface_index, input_index;
-    int width, height, row_stride;
+    int width, height, max_width, max_height, row_stride;
     unsigned nal_length;
     bool length_prefixed;
     uint8_t parameters[MAX_PARAMETERS];
@@ -162,6 +165,9 @@ static int load_api(void)
     void *picture = NULL;
     if (sceKernelDlsym(module, "sceVideodec2GetPictureInfo", &picture) == 0 && picture)
         memcpy(&api.picture, &picture, sizeof(picture));
+    void *reset = NULL;
+    if (sceKernelDlsym(module, "sceVideodec2Reset", &reset) == 0 && reset)
+        memcpy(&api.reset, &reset, sizeof(reset));
     loaded = true;
     return 0;
 failed:
@@ -172,7 +178,7 @@ failed:
 static int allocate_memory(DirectMemory *block, size_t bytes, int type)
 {
     if (!bytes) return 0;
-    if (bytes > 256u * 1024 * 1024) return AVERROR(EOVERFLOW);
+    if (bytes > 768u * 1024 * 1024) return AVERROR(EOVERFLOW);
     size_t rounded = (bytes + PAGE_BYTES - 1) & ~(size_t)(PAGE_BYTES - 1);
     int error = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), rounded,
                                               PAGE_BYTES, type, &block->offset);
@@ -302,16 +308,21 @@ static int create_compute_queue(Ps4VideoDecoder *state)
     return error < 0 ? error : AVERROR(EIO);
 }
 
-int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
+int ps4_video_open(Ps4VideoDecoder **output, int width, int height, int max_width, int max_height,
                    const uint8_t *parameters, size_t parameter_size, unsigned depth)
 {
     if (!depth || depth > MAX_DEPTH) return AVERROR(EINVAL);
-    if (native_failed_to_close || width <= 0 || height <= 0 || width > VIDEO_WIDTH || height > VIDEO_HEIGHT)
+    if (max_width < VIDEO_WIDTH) max_width = VIDEO_WIDTH;
+    if (max_height < VIDEO_HEIGHT) max_height = VIDEO_HEIGHT;
+    if (native_failed_to_close || width <= 0 || height <= 0 || width > max_width || height > max_height ||
+        max_width > PRO_WIDTH || max_height > PRO_HEIGHT)
         return AVERROR(ENOSYS);
     Ps4VideoDecoder *state = calloc(1, sizeof(*state));
     if (!state) return AVERROR(ENOMEM);
     state->width = width;
     state->height = height;
+    state->max_width = max_width;
+    state->max_height = max_height;
     int error = read_parameters(state, parameters, parameter_size);
     if (error < 0) goto failed;
     log_parameters(state);
@@ -320,8 +331,9 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     error = create_compute_queue(state);
     if (error < 0) goto failed;
     const DecoderConfig config = {
-        .size = sizeof(config), .resource_type = 1, .codec = 1, .profile = 100, .level = 51,
-        .width = VIDEO_WIDTH, .height = (VIDEO_HEIGHT + 15) & ~15, .reference_frames = 4,
+        .size = sizeof(config), .resource_type = 1, .codec = 1, .profile = 100,
+        .level = max_height > VIDEO_HEIGHT ? 52 : 51,
+        .width = max_width, .height = (max_height + 15) & ~15, .reference_frames = 4,
         .depth = depth, .queue = state->queue, .affinity = 0x3f, .priority = 700,
         .progressive = true
     };
@@ -330,7 +342,7 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     if (error < 0) goto failed;
     size_t alignment = memory.surface_alignment ? memory.surface_alignment : 256;
     if (alignment > PAGE_BYTES || (alignment & (alignment - 1)) ||
-        !memory.surface_size || memory.surface_size > 16u * 1024 * 1024) {
+        !memory.surface_size || memory.surface_size > 32u * 1024 * 1024) {
         error = AVERROR_INVALIDDATA;
         goto failed;
     }
@@ -353,7 +365,7 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
     memory.shared = state->shared.mapping;
     error = api.decoder_create(&config, &memory, &state->decoder);
     if (error < 0) goto failed;
-    int frame_size = av_image_get_buffer_size(AV_PIX_FMT_NV12, VIDEO_WIDTH, VIDEO_HEIGHT, 64);
+    int frame_size = av_image_get_buffer_size(AV_PIX_FMT_NV12, max_width, max_height, 64);
     if (!state->decoder || frame_size <= 0) {
         error = AVERROR(EIO);
         goto failed;
@@ -363,7 +375,7 @@ int ps4_video_open(Ps4VideoDecoder **output, int width, int height,
         error = AVERROR(ENOMEM);
         goto failed;
     }
-    state->row_stride = (VIDEO_WIDTH + 63) & ~63;
+    state->row_stride = (max_width + 63) & ~63;
     *output = state;
     return 0;
 failed:
@@ -391,12 +403,26 @@ static int convert_length_prefixed(const Ps4VideoDecoder *state, uint8_t *dest, 
     return (int)length;
 }
 
+/* After a resolution change the stream carries its own SPS. Sending the original
+ * one in front of it would start two sequences in a single access unit. */
+static bool has_sps(const uint8_t *data, size_t size)
+{
+    for (size_t i = 0; i + 3 < size; ++i) {
+        if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
+        const unsigned type = data[i + 3] & 31;
+        if (type == 7) return true;
+        if (type == 1 || type == 5) return false; /* Parameter sets precede the picture. */
+        i += 2;
+    }
+    return false;
+}
+
 static int make_access_unit(const Ps4VideoDecoder *state, uint8_t *dest, const uint8_t *data,
                             size_t size, bool keyframe)
 {
-    size_t length = keyframe ? state->parameter_size : 0;
-    if (length) memcpy(dest, state->parameters, length);
     const bool has_start_code = annex_b(data, size);
+    size_t length = keyframe && !(has_start_code && has_sps(data, size)) ? state->parameter_size : 0;
+    if (length) memcpy(dest, state->parameters, length);
     if (state->length_prefixed || !has_start_code) {
         int result = convert_length_prefixed(state, dest, length, data, size);
         if (result >= 0 || !has_start_code) return result;
@@ -454,6 +480,17 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
     DecoderOutput output = {.size = sizeof(output)};
     uint64_t begin = sceKernelGetProcessTime();
     int error = api.decode(state->decoder, &input, &surface, &output);
+    if (error == VIDEODEC2_NEW_SEQUENCE && api.reset) {
+        /* Steam changes resolution when a game starts or ends. Restart the
+         * decoder's sequence state and submit the same access unit again. */
+        int reset = api.reset(state->decoder);
+        startup_log_result("Videodec2 new sequence, reset", reset);
+        if (reset >= 0) {
+            output = (DecoderOutput){.size = sizeof(output)};
+            surface.accepted = false;
+            error = api.decode(state->decoder, &input, &surface, &output);
+        }
+    }
     timing->api_us = (unsigned)(sceKernelGetProcessTime() - begin);
     if (error) return error < 0 ? error : AVERROR(EIO);
     if (output.damaged) return AVERROR_INVALIDDATA;
@@ -461,7 +498,8 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
     const unsigned pitch = output.pitch_bytes ? output.pitch_bytes : output.pitch;
     const uintptr_t start = (uintptr_t)state->surfaces.mapping, address = (uintptr_t)output.data;
     if (!output.data || output.format != 0 || !output.width || !output.height ||
-        output.width > ((VIDEO_WIDTH + 255) & ~255) || output.height > ((VIDEO_HEIGHT + 15) & ~15) ||
+        output.width > (unsigned)((state->max_width + 255) & ~255) ||
+        output.height > (unsigned)((state->max_height + 15) & ~15) ||
         pitch < output.width || pitch > 4096 || address < start || (address - start) % state->surface_stride ||
         (address - start) / state->surface_stride >= SURFACE_SLOTS ||
         output.capacity > state->surface_stride) return AVERROR_INVALIDDATA;
@@ -477,7 +515,7 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
         output.width == (unsigned)((state->width + 255) & ~255)) width = state->width;
     if (output.height == (unsigned)((state->height + 15) & ~15)) height = state->height;
     if (picture.valid && picture.progressive && picture.cropped &&
-        picture.width_in_mbs_minus_one < 128 && picture.height_in_mbs_minus_one < 68) {
+        picture.width_in_mbs_minus_one < PRO_WIDTH / 16 && picture.height_in_mbs_minus_one < PRO_HEIGHT / 16) {
         unsigned coded_width = (picture.width_in_mbs_minus_one + 1) * 16;
         unsigned coded_height = (picture.height_in_mbs_minus_one + 1) * 16;
         uint64_t crop_x = 2 * ((uint64_t)picture.crop_left + picture.crop_right);
@@ -491,7 +529,7 @@ int ps4_video_decode(Ps4VideoDecoder *state, const uint8_t *data, size_t size,
     const unsigned chroma_width = (width + 1) & ~1;
     const size_t y_bytes = (size_t)pitch * output.height;
     const size_t required = y_bytes + (size_t)pitch * ((top + height + 1) / 2);
-    if (width > VIDEO_WIDTH || height > VIDEO_HEIGHT || left + chroma_width > pitch ||
+    if (width > (unsigned)state->max_width || height > (unsigned)state->max_height || left + chroma_width > pitch ||
         top + height > output.height || required > state->surface_stride ||
         (output.capacity && required > output.capacity)) return AVERROR_INVALIDDATA;
 

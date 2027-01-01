@@ -7,7 +7,8 @@
 
 typedef struct Ps4VideoDecoder Ps4VideoDecoder;
 
-int ps4_video_open(Ps4VideoDecoder **decoder, int width, int height,
+/* max_width and max_height are the largest picture that the stream may switch to. */
+int ps4_video_open(Ps4VideoDecoder **decoder, int width, int height, int max_width, int max_height,
                    const uint8_t *parameters, size_t parameter_size, unsigned depth);
 void ps4_video_close(Ps4VideoDecoder **decoder);
 

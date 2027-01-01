@@ -8,15 +8,15 @@ An experimental, unofficial Steam Remote Play client for PlayStation 4 running G
 
 An earlier build was tested by a user on a physical PS4 running system software **13.02** with GoldHEN. Check the release notes for the verification status of each new build.
 
-## 0.2.13 test interface
+## 0.2.14 test interface
 
-Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the seven supported profiles. Diagnostics always start off. Open the two-finger menu and choose Stream settings > Performance overlay to toggle the FPS counters and graph for this app run. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in the log are microseconds. Logging is asynchronous and bounded.
+Move left/right to select a discovered PC. Cross connects, Square pairs again. The plus tile pairs the last selected host. Press Down then Cross to open Settings. Use left/right on Stream quality to cycle the video modes. Diagnostics always start off. Open the two-finger menu and choose Stream settings > Performance overlay to toggle the FPS counters and graph for this app run. RX, DEC and OUT indicate received, decoded and submitted frames per second. FLIP counts video flips observed via VideoOut, excluding UI redraws. The graph shows 100 recent observed frame intervals, capped at 48 ms. Peak timing values in the log are microseconds. Logging is asynchronous and bounded.
 
-During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
+During video playback rest two fingers on the touchpad for 650 ms without clicking. Navigate with Up/Down, confirm with Cross and return with Circle. Triangle switches between Big Picture and Desktop by reconnecting. If buttons stop working after a game ends, Steam has left you on the Windows desktop: choose Steam button (or hold L1 + R1 + OPTIONS) or Reopen Big Picture. Stream settings changes the profile for the next connection. Screen size opens live calibration. Disconnect ends the session.
 
-### Hardware decoding in 0.2.13
+### Hardware decoding
 
-All HW profiles now use pipeline depth 1, so a frame is not held until the next one arrives. Depth 2 is tried if depth 1 cannot start, then software. Decoded surfaces are in CPU-cached Onion memory instead of Garlic. Steam lowers its target frame rate when the reported decode time is high, so both affect FPS as well as latency. If decoding plus copying still takes longer than one frame interval for two seconds in a row, the app switches to FFmpeg for that session and the overlay shows SW fallback. Not yet verified on a console.
+All HW profiles now use pipeline depth 1, so a frame is not held until the next one arrives. Depth 2 is tried if depth 1 cannot start, then software. Decoded surfaces are in CPU-cached Onion memory instead of Garlic. Steam lowers its target frame rate when the reported decode time is high, so both affect FPS as well as latency. If decoding plus copying still takes longer than one frame interval for two seconds in a row, the app switches to FFmpeg for that session and the overlay shows SW fallback. A 0.2.13 console log showed about 10 ms of decoding and 1.2 ms of copying per 1080p frame. Since 0.2.14 Videodec2 is reset and continues when Steam changes resolution. That part is not yet verified on a console.
 
 The mint line in the optional performance overlay reports the active depth. API is average time inside the decoder call, COPY is average NV12 transfer time and AGE is average input-to-output time, in microseconds. Q is peak pending count, LAG is the largest number of frames held back and FIFO counts frames matched without a picture tag. Per-second samples including maxima are in the log.
 
@@ -29,19 +29,16 @@ The mint line in the optional performance overlay reports the active depth. API 
 
 ## Video profiles
 
-Press **R1** in the host list to cycle profiles. Your selection is saved and applied on the next connection. A fresh installation defaults to **720p / 30 FPS (HW)**.
+Press **R1** in the host list to change the mode. Your selection is saved and applied on the next connection. A fresh installation defaults to **1080p**. Every mode requests 60 FPS.
 
-| Profile | Requested bitrate limit | Decoder |
-| --- | ---: | --- |
-| 720p / 30 FPS (HW) | 6 Mbps | Videodec2 |
-| 720p / 30 FPS | 6 Mbps | FFmpeg |
-| 720p / 60 FPS (HW) | 11 Mbps | Videodec2 |
-| 720p / 60 FPS | 11 Mbps | FFmpeg |
-| 1080p / 30 FPS | 14 Mbps | FFmpeg |
-| 1080p / 60 FPS | 20 Mbps | FFmpeg |
-| 1080p / 60 FPS (HW) | 20 Mbps | Videodec2 |
+| Mode | Consoles | Requested bitrate limit |
+| --- | --- | ---: |
+| 4K / 60 FPS | PS4 Pro | 60 Mbps |
+| 2K / 60 FPS | PS4 Pro | 35 Mbps |
+| 1080p / 60 FPS | all | 20 Mbps |
+| 720p / 60 FPS | all | 11 Mbps |
 
-HW profiles use the PS4 system module `libSceVideodec2` for H.264 and fall back to FFmpeg if hardware decoding fails. Actual resolution and frame rate depend on Steam, the network, and the PS4.
+All modes decode H.264 with the PS4 system module `libSceVideodec2`. 1080p and 720p fall back to FFmpeg if it fails. If a Pro cannot decode or draw 4K or 2K within a 60 FPS frame for two seconds, the app reconnects one mode lower. Steam never sends more than the PC renders: 4K needs a 4K desktop or game. 4K and 2K are not yet verified on a console. Actual resolution and frame rate depend on Steam, the network, and the PS4.
 
 ## Screen fit
 
@@ -81,4 +78,4 @@ The dependency script fetches pinned sources and builds FFmpeg. The package scri
 - The package uses [FFmpeg](https://ffmpeg.org/) 6.1.4 for H.264 decoding (LGPL), [Opus](https://github.com/xiph/opus) 1.5.2 (BSD-3-Clause), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 2.28.10 (Apache-2.0 or GPL-2.0-or-later), and [protobuf-c](https://github.com/protobuf-c/protobuf-c) 1.5.2 (BSD-2-Clause). See the upstream sources for license terms.
 - The package includes helper modules from [OpenOrbis 0.5.4](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/tree/v0.5.4).
 - References for the PS4 hardware decoder ABI include [Moonlight DX PS4](https://git.fourletterworkshop.com/moonlight-dx-ps4/blob/main/src/moonlight/VideoDecoder.cpp) and [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/videodec/videodec2.h).
-- The UI uses the public domain [font8x8](https://github.com/dhepper/font8x8) font. This project is unaffiliated with Valve or Sony.
+- The UI uses [Atkinson Hyperlegible](https://github.com/google/fonts/tree/main/ofl/atkinsonhyperlegible) (OFL) drawn with the public domain [stb_truetype](https://github.com/nothings/stb). This project is unaffiliated with Valve or Sony.

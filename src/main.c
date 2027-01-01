@@ -14,25 +14,19 @@
 #include <string.h>
 
 enum { MAX_HOSTS = 12 };
-enum { PROFILE_1080_30, PROFILE_720_30, PROFILE_1080_60, PROFILE_720_60, PROFILE_1080_60_HW, PROFILE_720_30_HW,
-       PROFILE_720_60_HW, PROFILE_COUNT };
+enum { PROFILE_2160, PROFILE_1440, PROFILE_1080, PROFILE_720, PROFILE_COUNT };
 typedef struct {
     unsigned width, height, fps, bitrate;
     IHS_StreamQuality quality;
     const char *label;
     unsigned hardware; /* 0 = FFmpeg, otherwise Videodec2 pipeline depth */
 } StreamProfile;
+/* Every mode asks Steam for 60 FPS. The first two are offered on a PS4 Pro only. */
 static const StreamProfile profiles[PROFILE_COUNT] = {
-    [PROFILE_1080_30] = {VIDEO_WIDTH, VIDEO_HEIGHT, 30, 14000, IHS_StreamQualityBalanced, "1080p / 30 FPS", false},
-    [PROFILE_720_30] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast, "720p / 30 FPS", false},
-    [PROFILE_1080_60] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful, "1080p / 60 FPS", false},
-    [PROFILE_720_60] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced, "720p / 60 FPS", false},
-    [PROFILE_1080_60_HW] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful,
-                          "1080p / 60 FPS (HW)", 1},
-    [PROFILE_720_30_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 30, 6000, IHS_StreamQualityFast,
-                         "720p / 30 FPS (HW)", 1},
-    [PROFILE_720_60_HW] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced,
-                         "720p / 60 FPS (HW)", 1},
+    [PROFILE_2160] = {PRO_WIDTH, PRO_HEIGHT, 60, 60000, IHS_StreamQualityBalanced, "4K / 60 FPS", 1},
+    [PROFILE_1440] = {2560, 1440, 60, 35000, IHS_StreamQualityBalanced, "2K / 60 FPS", 1},
+    [PROFILE_1080] = {VIDEO_WIDTH, VIDEO_HEIGHT, 60, 20000, IHS_StreamQualityBeautiful, "1080p / 60 FPS", 1},
+    [PROFILE_720] = {SCREEN_WIDTH, SCREEN_HEIGHT, 60, 11000, IHS_StreamQualityBalanced, "720p / 60 FPS", 1},
 };
 static const char profile_path[] = "/data/steam-remote-ps4/video-profile.txt";
 static const char profile_temp[] = "/data/steam-remote-ps4/video-profile.tmp";
@@ -186,24 +180,37 @@ static void stream_failed(IHS_Client *client, const IHS_HostInfo *host, IHS_Stre
     post(EVENT_STREAM_FAILED, host, result);
 }
 
+static unsigned first_profile(void)
+{
+    return screen_is_pro() ? PROFILE_2160 : PROFILE_1080;
+}
+
+static unsigned step_profile(unsigned profile, bool back)
+{
+    const unsigned first = first_profile(), count = PROFILE_COUNT - first;
+    return first + (profile - first + (back ? count - 1 : 1)) % count;
+}
+
+/* The file holds the picture height. Versions before 0.2.14 stored an index. */
 static unsigned load_profile(void)
 {
     FILE *file = fopen(profile_path, "r");
-    if (!file) return PROFILE_720_30_HW;
-    int value = fgetc(file), end = fgetc(file);
+    if (!file) return PROFILE_1080;
+    unsigned value = PROFILE_COUNT;
+    const bool valid = fscanf(file, "%u", &value) == 1;
     fclose(file);
-    /* 0.2.11 and 0.2.12 had separate HW1 entries. Every HW profile now uses that mode. */
-    if (value == '7') value = '0' + PROFILE_1080_60_HW;
-    if (value == '8') value = '0' + PROFILE_720_60_HW;
-    if ((end != '\n' && end != EOF) || value < '0' || value >= '0' + PROFILE_COUNT) return PROFILE_720_30_HW;
-    return (unsigned)(value - '0');
+    if (!valid) return PROFILE_1080;
+    for (unsigned i = first_profile(); i < PROFILE_COUNT; ++i)
+        if (profiles[i].height == value) return i;
+    static const unsigned char was_720[] = {0, 1, 0, 1, 0, 1, 1, 0, 1};
+    return value < sizeof(was_720) && was_720[value] ? PROFILE_720 : PROFILE_1080;
 }
 
 static bool save_profile(unsigned profile)
 {
     FILE *file = fopen(profile_temp, "w");
     if (!file) return false;
-    bool ok = fprintf(file, "%u\n", profile) > 0;
+    bool ok = fprintf(file, "%u\n", profiles[profile].height) > 0;
     if (fclose(file) != 0) ok = false;
     if (ok && rename(profile_temp, profile_path) == 0) return true;
     remove(profile_temp);
@@ -392,19 +399,34 @@ static void calibrate_screen(ScreenArea *area, bool live, uint32_t buttons)
     }
 }
 
+/* 1 idle, 2 game, 3 desktop, 4 secure desktop, 5 music. The game itself is not logged. */
+static void host_activity(IHS_Session *session, int activity, uint64_t game, const char *name, void *unused)
+{
+    (void)session;
+    (void)game;
+    (void)name;
+    (void)unused;
+    startup_log_result("Steam host activity", activity);
+}
+
+enum { KEEP_MODE = -1, MODE_BIG_PICTURE, MODE_DESKTOP };
+
 static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *info,
                         const char *name, ScreenArea *area, StreamProfile profile,
-                        bool desktop, bool *switch_mode, unsigned *next_profile, bool *stats)
+                        bool desktop, int *next_mode, unsigned *next_profile, bool *stats)
 {
     static const IHS_StreamSessionCallbacks callbacks = {
         .configuring = configuring, .connected = connected, .finalized = finalized
     };
-    if (screen_set_stream_height((int)profile.height) < 0) return "Could not open the video output.";
+    /* Larger buffers are opened once Steam really sends a larger picture. */
+    if (screen_set_stream_height((int)(profile.height > VIDEO_HEIGHT ? VIDEO_HEIGHT : profile.height)) < 0) return "Could not open the video output.";
     IHS_Session *session = IHS_SessionCreate(config, info);
     if (!session) return "Could not create the Steam session.";
     atomic_store(&session_log_count, 0);
     IHS_SessionSetLogFunction(session, log_session);
     IHS_SessionSetSessionCallbacks(session, &callbacks, &profile);
+    static const IHS_StreamInputCallbacks input = {.activityState = host_activity};
+    IHS_SessionSetInputCallbacks(session, &input, NULL);
     startup_log_step(profile.label);
     const IHS_StreamClientCapabilities capabilities = {
         .decoderInfo = profile.hardware ? "PS4 Videodec2 H.264" : "PS4 FFmpeg software H.264",
@@ -414,7 +436,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     };
     IHS_SessionSetClientCapabilities(session, &capabilities);
     media_reset_video_status();
-    if (!media_attach(session, profile.hardware, profile.fps)) {
+    if (!media_attach(session, profile.hardware, profile.fps, profile.width, profile.height)) {
         IHS_SessionDestroy(session);
         return "Could not allocate video frames.";
     }
@@ -438,6 +460,9 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     MediaVideoStatus sample_start = {0}, hud_start = {0};
     uint64_t hud_started = started_at;
     unsigned previous_shown = screen_shown();
+    int seen_height = 0;
+    unsigned slow_renders = 0;
+    bool too_slow = false;
     char hud[192] = "Measuring stream FPS...";
     GamepadPointer pointer = {.cursor = {0.5f, 0.5f}};
     bool controls_open = false;
@@ -466,9 +491,36 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
                 media_hw_label(hud + len, sizeof(hud) - len);
             }
             previous_shown = shown;
+            if (profile.height > VIDEO_HEIGHT && got_video && !stopping) {
+                /* Follow the picture Steam really sends: a 1080p game needs no 4K buffers. */
+                const int height = status.decoded_height > 1440 ? PRO_HEIGHT :
+                                   status.decoded_height > VIDEO_HEIGHT ? 1440 : VIDEO_HEIGHT;
+                if (height == seen_height || !seen_height) {
+                    if (screen_set_stream_height(height) < 0) too_slow = true;
+                    redraw = true;
+                }
+                seen_height = height;
+                const unsigned renders = status.renders - hud_start.renders;
+                const uint64_t render = status.render_total_us - hud_start.render_total_us;
+                slow_renders = renders >= 10 && render / renders > 1000000 / profile.fps ? slow_renders + 1 : 0;
+                if (slow_renders >= 2) {
+                    int output_width, output_height;
+                    screen_output_size(&output_width, &output_height);
+                    slow_renders = 0;
+                    startup_log_result("Drawing is too slow at height", output_height);
+                    if (output_height <= status.decoded_height || !screen_reject_output()) too_slow = true;
+                }
+            }
             if (*stats) redraw |= got_video;
             hud_start = status;
             hud_started = hud_now;
+        }
+        /* Keep 60 FPS by reconnecting one mode lower instead of showing 30. */
+        if (!stopping && *next_mode == KEEP_MODE && profile.height > VIDEO_HEIGHT &&
+            (too_slow || media_video_status().hardware_fallback)) {
+            startup_log_step("This mode cannot hold 60 FPS, reconnecting one mode lower");
+            *next_profile = profile.height > 1440 ? PROFILE_1440 : PROFILE_1080;
+            *next_mode = desktop ? MODE_DESKTOP : MODE_BIG_PICTURE;
         }
         if (hud_now >= next_controls_draw) {
             redraw |= screen_sheet(controls_open, desktop, quick, row, *stats,
@@ -510,30 +562,34 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             gamepad_set_local(true);
             next_controls_draw = 0;
         } else if (controls_open && !stopping) {
-            int rows = quick ? 3 : 5;
+            int rows = quick ? 3 : 7;
             if (pressed & ORBIS_PAD_BUTTON_UP) row = (row + rows - 1) % rows;
             if (pressed & ORBIS_PAD_BUTTON_DOWN) row = (row + 1) % rows;
             bool accept = (pressed & ORBIS_PAD_BUTTON_CROSS) != 0;
             if ((pressed & ORBIS_PAD_BUTTON_CIRCLE) || (quick && accept && row == 2)) {
-                if (quick) { quick = false; row = 3; }
+                if (quick) { quick = false; row = 5; }
                 else controls_open = false;
             } else if (quick && accept) {
                 if (!row) {
-                    unsigned choice = (*next_profile + 1) % PROFILE_COUNT;
-                    *next_profile = choice;
+                    *next_profile = step_profile(*next_profile, false);
                 } else *stats = !*stats;
             } else if (!quick && (pressed & ORBIS_PAD_BUTTON_TRIANGLE)) {
-                *switch_mode = true;
+                *next_mode = desktop ? MODE_BIG_PICTURE : MODE_DESKTOP;
             } else if (accept) {
                 switch (row) {
                 case 0: controls_open = false; break;
-                case 1: *switch_mode = true; break;
-                case 2:
+                case 1:
+                    gamepad_press_steam();
+                    controls_open = false;
+                    break;
+                case 2: *next_mode = MODE_BIG_PICTURE; break;
+                case 3: *next_mode = MODE_DESKTOP; break;
+                case 4:
                     calibrate_screen(area, true, buttons);
                     previous = gamepad_buttons();
                     break;
-                case 3: quick = true; row = 0; break;
-                case 4: disconnect = true; break;
+                case 5: quick = true; row = 0; break;
+                case 6: disconnect = true; break;
                 }
             }
             if (pressed) { next_controls_draw = 0; redraw = true; }
@@ -548,7 +604,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             redraw = true;
             continue;
         }
-        const bool wants_close = *switch_mode ||
+        const bool wants_close = *next_mode != KEEP_MODE ||
                                  disconnect ||
                                  (buttons & GAMEPAD_EXIT) == GAMEPAD_EXIT ||
                                  (!got_video && (pressed & ORBIS_PAD_BUTTON_CIRCLE));
@@ -587,6 +643,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
         playback_end = media_video_status();
     }
     IHS_SessionThreadedJoin(session);
+    if (profile.height > VIDEO_HEIGHT) (void)screen_set_stream_height(VIDEO_HEIGHT);
     bool host_stopped = IHS_SessionHostRequestedStop(session);
     MediaVideoStatus video = media_video_status();
     startup_log_result("Steam host requested stop", host_stopped);
@@ -708,8 +765,7 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             }
             if ((pressed & ORBIS_PAD_BUTTON_R1) || (tab == 2 && !row &&
                 (accept || (pressed & (ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT))))) {
-                unsigned step = (pressed & ORBIS_PAD_BUTTON_LEFT) ? PROFILE_COUNT - 1 : 1;
-                video_profile = (video_profile + step) % PROFILE_COUNT;
+                video_profile = step_profile(video_profile, (pressed & ORBIS_PAD_BUTTON_LEFT) != 0);
                 if (!save_profile(video_profile))
                     snprintf(status, sizeof(status), "Video mode could not be saved.");
                 else status[0] = 0;
@@ -752,10 +808,10 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             info.steamId = paired.steam_id;
             IHS_ClientConfig session_config = *config;
             session_config.secretKey = paired.secret;
-            bool switch_mode = false;
+            int next_mode = KEEP_MODE;
             unsigned prior_profile = video_profile;
             const char *stream_status = play(&session_config, &info, target.hostname, &area,
-                                             profiles[video_profile], desktop, &switch_mode, &video_profile, &stats);
+                                             profiles[video_profile], desktop, &next_mode, &video_profile, &stats);
             memset(&info, 0, sizeof(info));
             snprintf(status, sizeof(status), "%s", stream_status);
             if (prior_profile != video_profile && !save_profile(video_profile))
@@ -763,8 +819,8 @@ static void menu(IHS_Client *client, const IHS_ClientConfig *config)
             phase = BROWSING;
             next_draw = 0;
             previous = gamepad_buttons();
-            if (switch_mode) {
-                desktop = !desktop;
+            if (next_mode != KEEP_MODE) {
+                desktop = next_mode == MODE_DESKTOP;
                 if (request_stream(client, &target, &profiles[video_profile], desktop)) {
                     phase = REQUESTING;
                     deadline = sceKernelGetProcessTime() + 30000000;

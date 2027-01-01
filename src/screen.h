@@ -2,7 +2,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720, VIDEO_WIDTH = 1920, VIDEO_HEIGHT = 1080 };
+enum { SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720, VIDEO_WIDTH = 1920, VIDEO_HEIGHT = 1080,
+       PRO_WIDTH = 3840, PRO_HEIGHT = 2160 };
 typedef struct {
     int left, top, right, bottom;
     bool fill;
@@ -16,6 +17,10 @@ typedef struct {
 
 int screen_init(void);
 int screen_set_stream_height(int height);
+/* Stop using the current buffer size and open the next best one. False if there is none. */
+bool screen_reject_output(void);
+/* True on a PS4 Pro, which runs the app in its own mode (param.sfo ATTRIBUTE 0x800000). */
+bool screen_is_pro(void);
 void screen_shutdown(void);
 uint32_t *screen_pixels(void);
 int screen_present(void);

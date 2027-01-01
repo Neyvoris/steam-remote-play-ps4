@@ -33,6 +33,7 @@ static uint64_t render_us;
 static unsigned render_attempts;
 static uint64_t session_identity, presentation_serial, previous_present_us;
 static unsigned prefer_hardware;
+static int max_video_width = VIDEO_WIDTH, max_video_height = VIDEO_HEIGHT;
 static atomic_uint active_depth;
 static atomic_bool hardware_active, hardware_fallback;
 static atomic_int hardware_error;
@@ -46,6 +47,7 @@ static struct {
 } native_pending[MAX_NATIVE_PENDING];
 static unsigned native_pending_count;
 static uint64_t native_sequence;
+static unsigned native_frames; /* decoded since the native decoder was opened */
 typedef struct {
     uint64_t since, api, copy, age;
     unsigned calls, frames, empty, fifo, reordered, lag, pending;
@@ -161,6 +163,8 @@ MediaVideoStatus media_video_status(void)
         status.sample_aspect_den = display_frame->sample_aspect_ratio.den;
     }
     if (status.received) status.average_decode_us = (unsigned)(atomic_load(&decode_us) / status.received);
+    status.renders = render_attempts;
+    status.render_total_us = render_us;
     if (render_attempts) status.average_render_us = (unsigned)(render_us / render_attempts);
     return status;
 }
@@ -264,13 +268,13 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
     if (!frame) return AVERROR(ENOMEM);
     if (prefer_hardware && !atomic_load(&hardware_fallback) && config->codec == IHS_StreamVideoCodecH264) {
         int result = ps4_video_open(&native_decoder, (int)config->width, (int)config->height,
-                                    config->codecData, config->codecDataLen, prefer_hardware);
+                                    max_video_width, max_video_height, config->codecData, config->codecDataLen, prefer_hardware);
         unsigned actual = prefer_hardware;
         if (result && actual == 1) {
             startup_log_result("Videodec2 HW1 init failed, retry HW2", result);
             actual = 2;
             result = ps4_video_open(&native_decoder, (int)config->width, (int)config->height,
-                                    config->codecData, config->codecDataLen, actual);
+                                    max_video_width, max_video_height, config->codecData, config->codecDataLen, actual);
         }
         if (!result) {
             atomic_store(&active_depth, actual);
@@ -280,6 +284,7 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
             snprintf(last_sample, sizeof(last_sample), "HW%u measuring...", actual);
             pthread_mutex_unlock(&metrics_lock);
             native_sequence = 0;
+            native_frames = 0;
             atomic_store(&hardware_active, true);
             startup_log_step("Videodec2 initialized");
             return 0;
@@ -376,16 +381,49 @@ typedef struct {
     int chroma_step, luma_scale, luma_bias;
     bool semiplanar, contiguous;
     ColorMatrix matrix;
-    int horizontal[VIDEO_WIDTH];
+    bool blend, enlarge;
+    int horizontal[PRO_WIDTH], interpolated[PRO_WIDTH];
 } RenderJob;
 
 static RenderJob render_job;
+
+/* Scaled output. Shrinking averages 2x2 neighbours. Enlarging doubles the row
+ * with half-way samples, which horizontal half-pixel positions then index. */
+static void filter_luma(uint8_t *dest, const uint8_t *row, const uint8_t *below, int width, bool enlarge)
+{
+    int x = 0;
+    for (; x + 17 <= width; x += 16) {
+        const __m128i here = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(row + x)),
+                                          _mm_loadu_si128((const __m128i *)(below + x)));
+        const __m128i next = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(row + x + 1)),
+                                          _mm_loadu_si128((const __m128i *)(below + x + 1)));
+        const __m128i half = _mm_avg_epu8(here, next);
+        if (enlarge) {
+            _mm_storeu_si128((__m128i *)(dest + 2 * x), _mm_unpacklo_epi8(here, half));
+            _mm_storeu_si128((__m128i *)(dest + 2 * x + 16), _mm_unpackhi_epi8(here, half));
+        } else {
+            _mm_storeu_si128((__m128i *)(dest + x), half);
+        }
+    }
+    for (; x < width; ++x) {
+        const int right = x + 1 < width ? x + 1 : x;
+        const int here = (row[x] + below[x] + 1) / 2, next = (row[right] + below[right] + 1) / 2;
+        const uint8_t half = (uint8_t)((here + next + 1) / 2);
+        if (enlarge) {
+            dest[2 * x] = (uint8_t)here;
+            dest[2 * x + 1] = half;
+        } else {
+            dest[x] = half;
+        }
+    }
+}
 
 static void render_rows(const RenderJob *job, int row_begin, int row_end)
 {
     const AVFrame *source = job->source;
     const int output_width = job->output_width, x_start = job->x_start, x_end = job->x_end;
-    uint8_t scaled_luma[VIDEO_WIDTH], scaled_cb[VIDEO_WIDTH], scaled_cr[VIDEO_WIDTH];
+    uint8_t scaled_luma[PRO_WIDTH], scaled_cb[PRO_WIDTH], scaled_cr[PRO_WIDTH];
+    uint8_t filtered[2 * PRO_WIDTH];
     int previous_chroma_row = -1;
     for (int y = row_begin; y < row_end; ++y) {
         uint32_t *dest = job->pixels + (size_t)y * output_width;
@@ -416,7 +454,15 @@ static void render_rows(const RenderJob *job, int row_begin, int row_end)
                                _mm_unpacklo_epi8(u, u), _mm_unpacklo_epi8(v, v), &job->matrix);
             }
         } else {
-            for (int i = x_start; i < x_end; ++i) scaled_luma[i] = luma[job->horizontal[i]];
+            if (job->blend) {
+                const uint8_t *below = luma;
+                const bool lower_half = (int64_t)(y - job->scaled_top) * job->height * 2 / job->scaled_height & 1;
+                if (sy + 1 < job->height && (!job->enlarge || lower_half)) below += source->linesize[0];
+                filter_luma(filtered, luma, below, job->width, job->enlarge);
+                for (int i = x_start; i < x_end; ++i) scaled_luma[i] = filtered[job->interpolated[i]];
+            } else {
+                for (int i = x_start; i < x_end; ++i) scaled_luma[i] = luma[job->horizontal[i]];
+            }
             if (sy / 2 != previous_chroma_row) {
                 for (int i = x_start; i < x_end; ++i) {
                     const int chroma = job->horizontal[i] / 2 * job->chroma_step;
@@ -433,9 +479,10 @@ static void render_rows(const RenderJob *job, int row_begin, int row_end)
         }
         for (; x < x_end; ++x) {
             int sx = job->horizontal[x];
+            int level = job->contiguous ? luma[sx] : scaled_luma[x];
             int chroma = (sx / 2) * job->chroma_step;
             int u = cb[chroma] - 128, v = cr[chroma] - 128;
-            int yy = job->luma_scale * luma[sx] - job->luma_bias;
+            int yy = job->luma_scale * level - job->luma_bias;
             unsigned red = clip_byte((yy + 459 * v + 128) >> 8);
             unsigned green = clip_byte((yy - 55 * u - 136 * v + 128) >> 8);
             unsigned blue = clip_byte((yy + 541 * u + 128) >> 8);
@@ -560,8 +607,13 @@ static void render_image(uint32_t *pixels, const AVFrame *source, ScreenArea are
         .bias = _mm_set1_epi32(128 - job->luma_bias)
     };
     job->contiguous = width == scaled_width && (job->x_start - scaled.left) % 2 == 0;
-    for (int x = job->x_start; x < job->x_end; ++x)
+    job->enlarge = width < scaled_width;
+    job->blend = !job->contiguous && width <= PRO_WIDTH;
+    for (int x = job->x_start; x < job->x_end; ++x) {
         job->horizontal[x] = (int)((int64_t)(x - scaled.left) * width / scaled_width);
+        job->interpolated[x] = job->enlarge ? (int)((int64_t)(x - scaled.left) * width * 2 / scaled_width) :
+                                              job->horizontal[x];
+    }
 
     if (!render_workers) {
         render_rows(job, 0, output_height);
@@ -678,6 +730,7 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
     bool fifo = frame->pts == AV_NOPTS_VALUE;
     frame->opaque_ref = native_pending[found].reference;
     bool first = !atomic_load(&decoded_frames);
+    ++native_frames;
     --native_pending_count;
     memmove(&native_pending[found], &native_pending[found + 1],
             (native_pending_count - found) * sizeof(native_pending[0]));
@@ -692,12 +745,20 @@ static IHS_StreamVideoSubmitResult decode_hardware(IHS_Buffer *buffer, IHS_Strea
     return IHS_StreamVideoSubmitOK;
 
 fallback:
-    report_hardware_failure(result);
     av_frame_unref(frame);
     ps4_video_close(&native_decoder);
     for (unsigned i = 0; i < native_pending_count; ++i)
         av_buffer_unref(&native_pending[i].reference);
     native_pending_count = 0;
+    /* A decoder that worked until now gets a fresh start before FFmpeg. */
+    if (native_frames && result != AVERROR(ETIMEDOUT)) {
+        startup_log_result("Videodec2 failed, reopening", result);
+        native_frames = 0;
+        result = ps4_video_open(&native_decoder, (int)current_video.width, (int)current_video.height,
+                                max_video_width, max_video_height, current_video.codecData, current_video.codecDataLen, atomic_load(&active_depth));
+        if (!result) return IHS_StreamVideoSubmitReportLost; /* Resume from the next IDR. */
+    }
+    report_hardware_failure(result);
     return open_software_decoder(&current_video) < 0 ? IHS_StreamVideoSubmitError :
            IHS_StreamVideoSubmitReportLost; /* Resume software decode from the next IDR. */
 }
@@ -919,7 +980,7 @@ static void video_stop_tracked(IHS_Session *session, const IHS_VideoEpochInfo *e
     video_stop(session, context);
 }
 
-bool media_attach(IHS_Session *session, unsigned hardware, unsigned fps)
+bool media_attach(IHS_Session *session, unsigned hardware, unsigned fps, unsigned max_width, unsigned max_height)
 {
     static const IHS_StreamVideoCallbacks video = {
         .startTracked = video_start_tracked, .submitTracked = video_submit, .stopTracked = video_stop_tracked,
@@ -934,6 +995,8 @@ bool media_attach(IHS_Session *session, unsigned hardware, unsigned fps)
     latest_frame = av_frame_alloc();
     display_frame = av_frame_alloc();
     prefer_hardware = hardware;
+    max_video_width = (int)max_width;
+    max_video_height = (int)max_height;
     frame_budget_us = 1000000 / (fps ? fps : 60);
     if (!latest_frame || !display_frame || !IHS_SessionSetVideoTrackingIdentity(session, ++session_identity)) {
         media_discard();
