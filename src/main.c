@@ -399,6 +399,8 @@ static void calibrate_screen(ScreenArea *area, bool live, uint32_t buttons)
     }
 }
 
+static atomic_int host_state;
+
 /* 1 idle, 2 game, 3 desktop, 4 secure desktop, 5 music. The game itself is not logged. */
 static void host_activity(IHS_Session *session, int activity, uint64_t game, const char *name, void *unused)
 {
@@ -406,6 +408,7 @@ static void host_activity(IHS_Session *session, int activity, uint64_t game, con
     (void)game;
     (void)name;
     (void)unused;
+    atomic_store(&host_state, activity);
     startup_log_result("Steam host activity", activity);
 }
 
@@ -423,6 +426,7 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     IHS_Session *session = IHS_SessionCreate(config, info);
     if (!session) return "Could not create the Steam session.";
     atomic_store(&session_log_count, 0);
+    atomic_store(&host_state, 0);
     IHS_SessionSetLogFunction(session, log_session);
     IHS_SessionSetSessionCallbacks(session, &callbacks, &profile);
     static const IHS_StreamInputCallbacks input = {.activityState = host_activity};
@@ -466,6 +470,8 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
     char hud[192] = "Measuring stream FPS...";
     GamepadPointer pointer = {.cursor = {0.5f, 0.5f}};
     bool controls_open = false;
+    bool left_steam = false;
+    uint64_t desktop_since = 0;
     bool quick = false, latched = false;
     int row = 0;
     uint64_t gesture_since = 0, next_controls_draw = 0;
@@ -554,6 +560,20 @@ static const char *play(const IHS_ClientConfig *config, const IHS_SessionInfo *i
             latched = false;
         }
         if (gesture && !latched && !gesture_since) gesture_since = now;
+        /* When a game closes, Steam may leave a Big Picture session on the
+         * Windows desktop, where buttons do nothing. Ask for Steam once. */
+        const int activity = atomic_load(&host_state);
+        if (activity == 1 || activity == 2) {
+            left_steam = true;
+            desktop_since = 0;
+        } else if (activity == 3 && left_steam && !desktop && !stopping) {
+            if (!desktop_since) desktop_since = now;
+            if (now - desktop_since >= UINT64_C(1500000) && !local_input && !controls_open) {
+                startup_log_step("Steam left Big Picture, pressing the Steam button");
+                gamepad_press_steam();
+                left_steam = false;
+            }
+        }
         bool disconnect = false;
         if (gesture && !latched && now - gesture_since >= UINT64_C(650000)) {
             latched = controls_open = local_input = true;

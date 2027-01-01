@@ -34,7 +34,7 @@ add_subdirectory("${DEPS}/opus" opus EXCLUDE_FROM_ALL)
 
 add_executable(steam-remote-ps4.elf src/main.c src/screen.c src/font.c src/font_data.S src/media.c src/ps4_video.c src/gamepad.c src/startup.c src/updates.c)
 set_source_files_properties(src/font_data.S PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}/assets"
-    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Regular.ttf;${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Bold.ttf")
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Regular.ttf;${CMAKE_SOURCE_DIR}/assets/AtkinsonHyperlegible-Bold.ttf;${CMAKE_SOURCE_DIR}/assets/tile.rgb")
 target_include_directories(steam-remote-ps4.elf PRIVATE "${FFMPEG}/include" "${IHS}/src" "${DEPS}/mbedtls/include")
 target_compile_options(steam-remote-ps4.elf PRIVATE -Wall -Wextra)
 target_link_libraries(steam-remote-ps4.elf PRIVATE ihs crypto opus

@@ -3,7 +3,9 @@
 #include "startup.h"
 #include <stddef.h>
 #include <time.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "font.h"
 #include <orbis/VideoOut.h>
@@ -497,14 +499,135 @@ bool screen_calibration_preview(const ScreenCalibration *calibration)
 static const uint32_t ink = 0xffffffff, muted = 0xffc9c5c4;
 static const uint32_t focus = 0xffb7e697, panel = 0xff292524, backdrop = 0xff100d0c;
 
-static void box(uint32_t *f,int x,int y,int w,int h,int r,uint32_t c)
+/* Rounded corners are blended with a known background, so nothing is read
+ * back from the display buffer. */
+static void box(uint32_t *f,int x,int y,int w,int h,int r,uint32_t c,uint32_t bg)
 {
-    rect(f,x,y+r,w,h-2*r,c);
-    int d=r;
-    for(int i=0;i<r;i++){
-        while(d>0 && (r-d+1)*(r-d+1)+(r-i-1)*(r-i-1)<=r*r) --d;
-        rect(f,x+d,y+i,w-2*d,1,c);
-        rect(f,x+d,y+h-i-1,w-2*d,1,c);
+    const int left=x*output_width/SCREEN_WIDTH,right=(x+w)*output_width/SCREEN_WIDTH;
+    const int top=y*output_height/SCREEN_HEIGHT,bottom=(y+h)*output_height/SCREEN_HEIGHT;
+    int radius=r*output_width/SCREEN_WIDTH;
+    if(radius>(right-left)/2)radius=(right-left)/2;
+    if(radius>(bottom-top)/2)radius=(bottom-top)/2;
+    if(left<0||top<0||right>output_width||bottom>output_height)return;
+    for(int py=top;py<bottom;py++){
+        uint32_t *line=f+(size_t)py*output_width;
+        const int edge=py-top<bottom-1-py?py-top:bottom-1-py;
+        int from=left,to=right;
+        if(edge<radius){
+            const float dy=(float)radius-(float)edge-0.5f;
+            for(int i=0;i<radius;i++){
+                const float dx=(float)radius-(float)i-0.5f;
+                const float cover=(float)radius-sqrtf(dx*dx+dy*dy)+0.5f;
+                if(cover<=0)continue;
+                const uint32_t shade=cover>=1?c:blend_text(bg,c,(unsigned)(cover*255));
+                line[left+i]=line[right-1-i]=shade;
+            }
+            from+=radius;
+            to-=radius;
+        }
+        for(int px=from;px<to;px++)line[px]=c;
+    }
+}
+
+/* Icons are described by signed distances on a 24 by 24 grid and drawn once
+ * per size at the output resolution, so their edges are smooth on any TV. */
+enum { ICON_MONITOR = 1, ICON_GEAR, ICON_PLAY, ICON_SCREEN, ICON_POWER, ICON_CHART, ICON_QUALITY,
+       ICON_BACK, ICON_PLUS, ICON_CROSS, ICON_CIRCLE, ICON_SQUARE, ICON_COUNT };
+
+static float disc(float x,float y,float cx,float cy,float r)
+{
+    return hypotf(x-cx,y-cy)-r;
+}
+
+static float stroke(float x,float y,float ax,float ay,float bx,float by,float r)
+{
+    const float vx=bx-ax,vy=by-ay;
+    const float t=fminf(1,fmaxf(0,((x-ax)*vx+(y-ay)*vy)/(vx*vx+vy*vy)));
+    return hypotf(x-ax-t*vx,y-ay-t*vy)-r;
+}
+
+static float panel_shape(float x,float y,float cx,float cy,float hw,float hh,float r)
+{
+    const float dx=fabsf(x-cx)-hw+r,dy=fabsf(y-cy)-hh+r;
+    return hypotf(fmaxf(dx,0),fmaxf(dy,0))+fminf(fmaxf(dx,dy),0)-r;
+}
+
+static float icon_distance(int icon,float x,float y)
+{
+    switch(icon){
+    case ICON_MONITOR:{
+        const float frame=fmaxf(panel_shape(x,y,12,9.5f,11,7.7f,2.4f),-panel_shape(x,y,12,9.5f,9.3f,6,1));
+        return fminf(frame,fminf(panel_shape(x,y,12,18.5f,1.3f,2.4f,0),stroke(x,y,7.8f,21,16.2f,21,1)));
+    }
+    case ICON_GEAR:{
+        const float dx=x-12,dy=y-12,r=hypotf(dx,dy),sector=0.78539816f;
+        float angle=atan2f(dy,dx);
+        angle-=sector*roundf(angle/sector);
+        const float tooth=panel_shape(r*cosf(angle),r*sinf(angle),8,0,3.3f,1.9f,0.8f);
+        return fmaxf(fminf(r-8,tooth),3.6f-r);
+    }
+    case ICON_PLAY:{
+        /* Normal of the edge from (6,3) to (21,12). */
+        const float slope=0.8574929f*(fabsf(y-12)-9)+0.5144958f*(x-6);
+        return fmaxf(6-x,slope);
+    }
+    case ICON_SCREEN:{
+        const float frame=fabsf(panel_shape(x,y,12,12,10,8,2))-1;
+        return fmaxf(frame,fmaxf(4.2f-fabsf(x-12),0)>0||fabsf(y-12)<2.8f?
+                     fmaxf(4.2f-fabsf(x-12),2.8f-fabsf(y-12)):-9);
+    }
+    case ICON_POWER:{
+        const float ring=fabsf(disc(x,y,12,13,8.5f))-1.1f;
+        const float gap=fmaxf(fabsf(x-12)-3.6f,y-12);
+        return fminf(fmaxf(ring,-gap),stroke(x,y,12,2.8f,12,11,1.1f));
+    }
+    case ICON_CHART:
+        return fminf(stroke(x,y,5,19,5,14,1.7f),fminf(stroke(x,y,12,19,12,5,1.7f),stroke(x,y,19,19,19,10,1.7f)));
+    case ICON_QUALITY:{
+        const float lines=fminf(stroke(x,y,3,7,21,7,1),stroke(x,y,3,17,21,17,1));
+        const float gaps=fminf(disc(x,y,15.5f,7,4.2f),disc(x,y,8.5f,17,4.2f));
+        return fminf(fmaxf(lines,-gaps),fminf(disc(x,y,15.5f,7,2.9f),disc(x,y,8.5f,17,2.9f)));
+    }
+    case ICON_BACK:
+        return fminf(stroke(x,y,15,5,8,12,1.3f),stroke(x,y,8,12,15,19,1.3f));
+    case ICON_PLUS:
+        return fminf(stroke(x,y,2,12,22,12,1.2f),stroke(x,y,12,2,12,22,1.2f));
+    case ICON_CROSS:
+        return fminf(stroke(x,y,3.5f,3.5f,20.5f,20.5f,1.6f),stroke(x,y,20.5f,3.5f,3.5f,20.5f,1.6f));
+    case ICON_CIRCLE:
+        return fabsf(disc(x,y,12,12,9.4f))-1.6f;
+    default:
+        return fabsf(panel_shape(x,y,12,12,9.4f,9.4f,1.2f))-1.6f;
+    }
+}
+
+static void icon(uint32_t *f,int kind,int x,int y,int size,uint32_t c,uint32_t bg)
+{
+    enum { CACHED_SIZES = 8 };
+    static struct { int pixels; uint8_t *mask; } cache[ICON_COUNT][CACHED_SIZES];
+    const int pixels=size*output_width/SCREEN_WIDTH;
+    const int left=x*output_width/SCREEN_WIDTH,top=y*output_height/SCREEN_HEIGHT;
+    if(pixels<1||left<0||top<0||left+pixels>output_width||top+pixels>output_height)return;
+    int slot=0;
+    while(slot<CACHED_SIZES-1&&cache[kind][slot].mask&&cache[kind][slot].pixels!=pixels)++slot;
+    uint8_t *mask=cache[kind][slot].mask;
+    if(!mask||cache[kind][slot].pixels!=pixels){
+        free(mask);
+        cache[kind][slot].mask=mask=malloc((size_t)pixels*pixels);
+        if(!mask)return;
+        cache[kind][slot].pixels=pixels;
+        const float unit=24.0f/(float)pixels;
+        for(int py=0;py<pixels;py++)for(int px=0;px<pixels;px++){
+            const float d=icon_distance(kind,((float)px+0.5f)*unit,((float)py+0.5f)*unit)/unit;
+            mask[py*pixels+px]=(uint8_t)(fminf(1,fmaxf(0,0.5f-d))*255);
+        }
+    }
+    for(int py=0;py<pixels;py++){
+        uint32_t *dest=f+(size_t)(top+py)*output_width+left;
+        for(int px=0;px<pixels;px++){
+            const unsigned alpha=mask[py*pixels+px];
+            if(alpha)dest[px]=alpha==255?c:blend_text(bg,c,alpha);
+        }
     }
 }
 
@@ -513,59 +636,77 @@ static void bold(uint32_t *f,int x,int y,int size,int limit,uint32_t c,const cha
     draw_text(f,x,y,size,limit,c,0,true,s);
 }
 
-static void monitor(uint32_t *f,int x,int y,int u,uint32_t c,uint32_t bg)
+/* The app's picture as a flat button with rounded corners. Every output pixel
+ * averages the part of the image that it covers. */
+static void tile(uint32_t *f,int x,int y,int size,uint32_t bg)
 {
-    box(f,x,y,16*u,11*u,2*u,c);
-    box(f,x+u,y+u,14*u,9*u,u,bg);
-    rect(f,x+7*u,y+11*u,2*u,2*u,c);
-    box(f,x+3*u,y+13*u,10*u,u,u/2,c);
-}
-
-static void gear(uint32_t *f,int x,int y,uint32_t c,uint32_t bg)
-{
-    for(int j=-16;j<=16;j++)for(int i=-16;i<=16;i++){
-        int a=i<0?-i:i,b=j<0?-j:j;
-        int d=a*a+b*b;
-        if((d>=100 && d<=169)||(d>=36 && d<=64)||
-           (d>=144 && d<=256 && (a<3||b<3||(a-b<4&&b-a<4))))
-            rect(f,x+i,y+j,1,1,c);
+    enum { SOURCE = 256, CACHED_SIZES = 6 };
+    extern const unsigned char tile_image[];
+    static struct { int pixels; uint32_t *colors; } cache[CACHED_SIZES];
+    const int pixels=size*output_width/SCREEN_WIDTH;
+    const int left=x*output_width/SCREEN_WIDTH,top=y*output_height/SCREEN_HEIGHT;
+    if(pixels<1||pixels>SOURCE||left<0||top<0||left+pixels>output_width||top+pixels>output_height)return;
+    int slot=0;
+    while(slot<CACHED_SIZES-1&&cache[slot].colors&&cache[slot].pixels!=pixels)++slot;
+    uint32_t *colors=cache[slot].colors;
+    if(!colors||cache[slot].pixels!=pixels){
+        free(colors);
+        cache[slot].colors=colors=malloc((size_t)pixels*pixels*sizeof(*colors));
+        if(!colors)return;
+        cache[slot].pixels=pixels;
+        for(int py=0;py<pixels;py++)for(int px=0;px<pixels;px++){
+            /* Areas in 1/pixels of a source pixel. */
+            uint64_t sum[3]={0},area=0;
+            for(int sy=py*SOURCE/pixels;sy<SOURCE&&sy*pixels<(py+1)*SOURCE;sy++)
+                for(int sx=px*SOURCE/pixels;sx<SOURCE&&sx*pixels<(px+1)*SOURCE;sx++){
+                    const int w=clamp((sx+1)*pixels,0,(px+1)*SOURCE)-clamp(sx*pixels,px*SOURCE,SOURCE*pixels);
+                    const int h=clamp((sy+1)*pixels,0,(py+1)*SOURCE)-clamp(sy*pixels,py*SOURCE,SOURCE*pixels);
+                    for(int k=0;k<3;k++)sum[k]+=(uint64_t)w*h*tile_image[(sy*SOURCE+sx)*3+k];
+                    area+=(uint64_t)w*h;
+                }
+            const float unit=24.0f/(float)pixels;
+            const float d=panel_shape(((float)px+0.5f)*unit,((float)py+0.5f)*unit,12,12,12,12,5)/unit;
+            const uint32_t alpha=(uint32_t)(fminf(1,fmaxf(0,0.5f-d))*255);
+            colors[py*pixels+px]=alpha<<24|(uint32_t)(sum[2]/area)<<16|(uint32_t)(sum[1]/area)<<8|(uint32_t)(sum[0]/area);
+        }
     }
-    (void)bg;
+    for(int py=0;py<pixels;py++){
+        uint32_t *dest=f+(size_t)(top+py)*output_width+left;
+        for(int px=0;px<pixels;px++){
+            const uint32_t color=colors[py*pixels+px];
+            if(color>>24)dest[px]=blend_text(bg,color,color>>24);
+        }
+    }
 }
 
 static void brand(uint32_t *f,int x,int y)
 {
-    box(f,x,y,32,32,16,ink);
-    box(f,x+15,y+4,14,14,7,backdrop);
-    box(f,x+18,y+7,8,8,4,ink);
-    for(int i=0;i<10;i++){
-        rect(f,x+9+i,y+19-i,7,5,backdrop);
-        rect(f,x+i,y+15+i/2,2,5,backdrop);
-    }
-    box(f,x+7,y+17,10,10,5,backdrop);
+    tile(f,x-2,y-3,38,backdrop);
     draw_text(f,x+43,y,25,x+245,ink,backdrop,true,"Remote Play");
 }
 
-static void hints(uint32_t *f,int x,int y,bool session)
-{
-    for(int i=0;i<17;i++){
-        rect(f,x+i,y+i,3,3,focus);
-        rect(f,x+16-i,y+i,3,3,focus);
-    }
-    draw_text(f,x+30,y-4,session?19:22,x+155,ink,backdrop,false,session?"Select":"Connect");
-    x+=session?141:167;
-    if(!session){
-        box(f,x,y,20,20,3,0xffb978ed);
-        box(f,x+3,y+3,14,14,1,backdrop);
-        draw_text(f,x+31,y-4,22,x+190,ink,backdrop,false,"Pair again");
-        x+=190;
-    }
-    box(f,x,y,20,20,10,0xff8081ff);
-    box(f,x+3,y+3,14,14,7,backdrop);
-    draw_text(f,x+31,y-4,session?19:22,x+135,ink,backdrop,false,session?"Close":"Exit");
-}
+/* A line of button hints. Each entry is a button icon followed by its label. */
+typedef struct { int button; const char *label; } Hint;
 
-static void shell(uint32_t *f,const char *title,const char *footer)
+static void hints(uint32_t *f,int x,int y,int size,const Hint *items,unsigned count)
+{
+    static const uint32_t colors[]={[ICON_CROSS]=0xffb7e697,[ICON_CIRCLE]=0xff8081ff,[ICON_SQUARE]=0xffb978ed};
+    for(unsigned i=0;i<count;i++){
+        if(items[i].button){
+            icon(f,items[i].button,x,y,size,colors[items[i].button],backdrop);
+            x+=size+9;
+        }
+        draw_text(f,x,y-size/5,size,1240,ink,backdrop,false,items[i].label);
+        const int pixels=size*output_width/SCREEN_WIDTH;
+        int width=0;
+        for(const char *ch=items[i].label;*ch;ch++)width+=font_advance(false,pixels,(unsigned char)*ch);
+        x+=width/64*SCREEN_WIDTH/output_width+size*3/2;
+    }
+}
+#define HINTS(f,x,y,size,...) hints(f,x,y,size,(const Hint[]){__VA_ARGS__}, \
+                                   sizeof((const Hint[]){__VA_ARGS__})/sizeof(Hint))
+
+static void shell(uint32_t *f,const char *title)
 {
     rect(f,0,0,1280,720,backdrop);
     brand(f,56,36);
@@ -575,8 +716,7 @@ static void shell(uint32_t *f,const char *title,const char *footer)
     if(tm) snprintf(clock_label,sizeof(clock_label),"%02d:%02d",tm->tm_hour,tm->tm_min);
     bold(f,1118,30,34,1236,ink,clock_label);
     bold(f,54,108,46,1226,ink,title);
-    tv_text(f,55,652,22,1080,ink,footer);
-    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.14");
+    tv_text(f,1098,654,19,1240,muted,"PS4  0.2.15");
 }
 
 // Integer ease-out. Time is monotonic microseconds, independent of stream FPS.
@@ -600,39 +740,39 @@ void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned 
     if(key!=last){last=key;changed=now;}
     int lift=6*ease(now-changed,145000)/1000;
     if(pin){
-        shell(f,"Pair with Steam","O   Cancel pairing");
-        box(f,54,200,1172,310,18,panel);
+        shell(f,"Pair with Steam");
+        HINTS(f,56,656,22,{ICON_CIRCLE,"Cancel pairing"});
+        box(f,54,200,1172,310,18,panel,backdrop);
         bold(f,94,232,92,740,focus,pin);
         tv_text(f,94,376,27,1200,ink,"Enter this PIN on your PC.");
         tv_text(f,94,424,23,1200,muted,"Steam > Settings > Remote Play > Pair Steam Link");
     }else if(tab==2){
-        shell(f,"Settings","Left / Right   Change profile       X   Select       O   Back");
+        shell(f,"Settings");
+        HINTS(f,56,656,22,{0,"Left / Right   Change mode"},{ICON_CROSS,"Select"},{ICON_CIRCLE,"Back"});
         const char *names[]={"Stream quality","Screen size","Performance overlay","Check for updates","Download update"};
         const char *values[]={profile,fill?"Fill   >":"Fit   >",stats?"On":"Off",">",">"};
         for(unsigned i=0;i<5;i++){
             int y=185+i*77, pad=i==row?lift:0;
             uint32_t c=i==row?backdrop:ink;
-            box(f,60-pad,y,1160+pad*2,66,12,i==row?focus:panel);
+            box(f,60-pad,y,1160+pad*2,66,12,i==row?focus:panel,backdrop);
             tv_text(f,85,y+16,26,720,c,names[i]);
             tv_text(f,860,y+16,25,1200,c,values[i]);
         }
         tv_text(f,55,580,21,1226,muted,*detail?detail:"Video profiles apply on the next connection. Logs for FTP: /data/steam-remote-ps4-logs");
     }else{
-        shell(f,"Computers",tab?"X   Settings      O   Back":pair?"X   Pair selected PC      O   Back":
-              "");
-        if(!tab&&!pair)hints(f,56,656,false);
+        shell(f,"Computers");
+        if(tab)HINTS(f,56,656,22,{ICON_CROSS,"Settings"},{ICON_CIRCLE,"Back"});
+        else if(pair)HINTS(f,56,656,22,{ICON_CROSS,"Pair selected PC"},{ICON_CIRCLE,"Back"});
+        else HINTS(f,56,656,22,{ICON_CROSS,"Connect"},{ICON_SQUARE,"Pair again"},{ICON_CIRCLE,"Exit"});
         unsigned first=selected/2*2;
         for(unsigned i=0;i<3;i++){
             bool add=i==2, active=!tab&&(add?pair:!pair&&i+first==selected&&count);
             if(!add&&i+first>=count)continue;
             int x=56+394*i,y=193-(active?lift:0);
             uint32_t bg=active?focus:panel,c=active?backdrop:ink;
-            if(active)box(f,x-4,y-4,386,228,16,ink);
-            box(f,x,y,378,220,12,bg);
-            if(add){
-                box(f,x+28,y+58,62,6,3,c);
-                box(f,x+56,y+30,6,62,3,c);
-            }else monitor(f,x+28,y+29,5,c,bg);
+            if(active)box(f,x-4,y-4,386,228,16,ink,backdrop);
+            box(f,x,y,378,220,12,bg,active?ink:backdrop);
+            icon(f,add?ICON_PLUS:ICON_MONITOR,x+24,y+24,add?72:88,c,bg);
             bold(f,x+25,y+130,27,x+360,c,add?"Pair a computer":hosts[i+first]);
             tv_text(f,x+25,y+167,22,x+357,active?backdrop:muted,
                     add?(pair&&count?hosts[selected]:""):active?"Ready to play":"Online");
@@ -644,8 +784,8 @@ void screen_tv_menu(unsigned tab,const char hosts[][64],unsigned count,unsigned 
             tv_text(f,1090,118,22,1226,muted,pages);
         }
         tv_text(f,56,444,20,1224,muted,detail);
-        box(f,54,516,1172,86,13,tab?focus:panel);
-        gear(f,107,559,tab?backdrop:ink,tab?focus:panel);
+        box(f,54,516,1172,86,13,tab?focus:panel,backdrop);
+        icon(f,ICON_GEAR,88,540,38,tab?backdrop:ink,tab?focus:panel);
         bold(f,154,540,28,800,tab?backdrop:ink,"Settings");
         tv_text(f,1178,537,32,1224,tab?backdrop:ink,">");
     }
@@ -656,7 +796,8 @@ void screen_menu(const char *status,const char *host,const char *detail)
 {
     uint32_t *f=screen_pixels();
     if(!f)return;
-    shell(f,status,strncmp(status,"Opening ",8)==0||!strcmp(status,"Connecting")?"O   Cancel":"");
+    shell(f,status);
+    if(strncmp(status,"Opening ",8)==0||!strcmp(status,"Connecting"))HINTS(f,56,656,22,{ICON_CIRCLE,"Cancel"});
     tv_text(f,56,220,30,1226,focus,host);
     tv_text(f,56,295,21,1226,muted,detail);
     (void)screen_present();
@@ -703,8 +844,8 @@ void screen_sheet_draw(uint32_t *f)
     int n=sheet.settings?3:7;
     int x=42-38*(1000-sheet.progress)/1000,y=sheet.settings?143:96;
     int h=156+n*53;
-    box(f,x,y,398,h,19,0xff484543);
-    box(f,x+1,y+1,396,h-2,18,backdrop);
+    box(f,x,y,398,h,19,0xff484543,backdrop);
+    box(f,x+1,y+1,396,h-2,18,backdrop,0xff484543);
     brand(f,x+21,y+17);
     draw_text(f,x+21,y+59,29,x+382,ink,backdrop,true,sheet.settings?"Stream settings":"Session menu");
     int step=ease(sceKernelGetProcessTime()-sheet.move,120000);
@@ -714,21 +855,15 @@ void screen_sheet_draw(uint32_t *f)
         bool active=i==sheet.row;
         int top=y+107+i*53;
         uint32_t bg=active?focus:panel,c=active?backdrop:ink;
-        if(active)box(f,x+16,top-2,366,49,10,ink);
-        box(f,x+18,top,362,45,9,bg);
-        if(!sheet.settings&&(i==2||i==3))monitor(f,x+35,top+15,1,c,bg);
-        else if(!sheet.settings&&i==5)gear(f,x+43,top+22,c,bg);
-        else if(!sheet.settings&&i==0){
-            for(int j=0;j<12;j++)rect(f,x+38+j,top+11+j,1,24-j*2,c);
-        }else if(!sheet.settings&&i==1)box(f,x+34,top+13,19,19,9,c);
-        else if(!sheet.settings&&i==4){
-            rect(f,x+33,top+14,21,17,c);
-            rect(f,x+35,top+16,17,13,bg);
-        }else draw_text(f,x+34,top+7,22,x+60,c,bg,false,(!sheet.settings||i==2)?"<":">");
+        if(active)box(f,x+16,top-2,366,49,10,ink,backdrop);
+        box(f,x+18,top,362,45,9,bg,active?ink:backdrop);
+        static const int item_icons[]={ICON_PLAY,0,ICON_MONITOR,ICON_MONITOR,ICON_SCREEN,ICON_GEAR,ICON_POWER};
+        static const int option_icons[]={ICON_QUALITY,ICON_CHART,ICON_BACK};
+        if(!sheet.settings&&i==1)tile(f,x+30,top+7,31,bg);
+        else icon(f,sheet.settings?option_icons[i]:item_icons[i],x+33,top+10,25,c,bg);
         draw_text(f,x+71,top+8,22,x+375,c,bg,false,sheet.settings?options[i]:items[i]);
     }
-    box(f,x+6,y+119+target+offset,4,22,2,focus);
-    if(sheet.settings)draw_text(f,x+22,y+h-40,18,x+385,ink,backdrop,false,
-        sheet.row==1?"X   Toggle FPS graph    O   Back":sheet.row==2?"X   Back     O   Back":"X   Next profile     O   Back");
-    else hints(f,x+23,y+h-37,true);
+    box(f,x+6,y+119+target+offset,4,22,2,focus,backdrop);
+    HINTS(f,x+23,y+h-37,19,{ICON_CROSS,!sheet.settings?"Select":sheet.row==0?"Next mode":sheet.row==1?"Toggle graph":"Back"},
+          {ICON_CIRCLE,sheet.settings?"Back":"Close"});
 }

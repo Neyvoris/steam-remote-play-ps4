@@ -9,4 +9,8 @@ font_regular:
     .globl font_bold
 font_bold:
     .incbin "AtkinsonHyperlegible-Bold.ttf"
+/* assets/icon0.png at 256 by 256, packed red, green, blue. */
+    .globl tile_image
+tile_image:
+    .incbin "tile.rgb"
     .section .note.GNU-stack,"",@progbits
